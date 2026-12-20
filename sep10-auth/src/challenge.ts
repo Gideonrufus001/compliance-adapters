@@ -206,7 +206,13 @@ export const MAX_TIMEOUT_SECONDS = 3600;
  * ```
  */
 export function assertBareDomain(name: string, value: string): void {
-  if (/:\/\/|\/|\s/.test(value)) {
+  // Bare hostname with an optional numeric port. Rejects schemes, paths, whitespace,
+  // userinfo, query/fragment chars, and other malformed values.
+  const isBareDomain =
+    /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?))*(?::\d{1,5})?$/.test(
+      value,
+    );
+  if (!isBareDomain) {
     throw new InvalidDomainError(name, value);
   }
 }
