@@ -369,6 +369,20 @@ export function generateChallenge(
   assertBareDomain('homeDomain', homeDomain);
   assertBareDomain('webAuthDomain', webAuthDomain);
 
+  const hasClientDomain = options.clientDomain != null;
+  const hasClientSigningKey = options.clientSigningKey != null;
+  if (hasClientDomain !== hasClientSigningKey) {
+    throw new Error('sep10-auth: clientDomain and clientSigningKey must both be provided together');
+  }
+  if (hasClientDomain) {
+    assertBareDomain('clientDomain', options.clientDomain as string);
+  }
+  if (hasClientSigningKey && !StrKey.isValidEd25519PublicKey(options.clientSigningKey as string)) {
+    throw new Error(
+      `sep10-auth: clientSigningKey must be a valid Stellar Ed25519 public key (G...), got "${options.clientSigningKey}"`,
+    );
+  }
+
   if (options.memo != null && clientAddress.startsWith('M')) {
     throw new MemoWithMuxedAccountError();
   }
