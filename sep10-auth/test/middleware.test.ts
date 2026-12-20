@@ -632,4 +632,20 @@ describe('createSep10Middleware - custom token extractor (#772)', () => {
     expect(next).toHaveBeenCalledWith(error);
     expect(res.status).not.toHaveBeenCalled();
   });
+
+  it('sets req.stellarClientDomain when the challenge includes a client domain', async () => {
+    const spy = jest
+      .spyOn(verifyModule, 'verifyChallenge')
+      .mockResolvedValue({ valid: true, address: 'GCLIENT', clientDomain: 'wallet.example' });
+    const middleware = createSep10Middleware(options);
+    const req = makeReq('Bearer abc');
+    const next = jest.fn();
+
+    await middleware(req, makeRes(), next as unknown as NextFunction);
+
+    expect(req.stellarAddress).toBe('GCLIENT');
+    expect(req.stellarClientDomain).toBe('wallet.example');
+    expect(next).toHaveBeenCalledWith();
+    spy.mockRestore();
+  });
 });

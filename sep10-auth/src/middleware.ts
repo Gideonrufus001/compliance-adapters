@@ -17,6 +17,8 @@ declare global {
       stellarAddress?: string;
       /** Identifier (`jti`) of the verified token; use with `RevocationStore.revokeToken`. */
       stellarTokenId?: string;
+      /** Wallet client domain from the verified challenge, when present. */
+      stellarClientDomain?: string;
     }
   }
 }
@@ -180,7 +182,7 @@ export type RequestHeaders = Record<string, string | string[] | undefined>;
  * ```
  */
 export type AuthenticateRequestResult =
-  | { ok: true; address: string; jti?: string }
+  | { ok: true; address: string; jti?: string; clientDomain?: string }
   | {
       ok: false;
       error: BearerErrorCode;
@@ -310,9 +312,12 @@ export async function verifyRequestHeaders(
     );
   }
 
-  return result.jti !== undefined
-    ? { ok: true, address: result.address, jti: result.jti }
-    : { ok: true, address: result.address };
+  return {
+    ok: true,
+    address: result.address,
+    ...(result.jti !== undefined ? { jti: result.jti } : {}),
+    ...(result.clientDomain ? { clientDomain: result.clientDomain } : {}),
+  };
 }
 
 /**
@@ -522,6 +527,7 @@ export function createSep10Middleware(options: Sep10MiddlewareOptions): RequestH
     logger.debug('sep10-auth: request authenticated', { address: result.address, path: req.path });
     req.stellarAddress = result.address;
     req.stellarTokenId = result.jti;
+    req.stellarClientDomain = result.clientDomain;
     next();
   };
 }
