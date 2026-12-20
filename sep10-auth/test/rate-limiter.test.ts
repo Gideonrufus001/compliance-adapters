@@ -156,6 +156,21 @@ describe('rateLimiter', () => {
     );
   });
 
+  it('returns the documented 429 body shape', async () => {
+    const middleware = rateLimiter({ windowMs: 60_000, maxRequests: 1 });
+
+    await invokeMiddleware(middleware, req, res, next); // 1st — ok
+    await invokeMiddleware(middleware, req, res, next); // 2nd — blocked
+
+    expect(res.status).toHaveBeenCalledWith(429);
+    expect(res.set).toHaveBeenCalledWith('Retry-After', '60');
+    expect(res.json).toHaveBeenCalledWith({
+      error: 'Too many requests',
+      code: 'rate_limit_exceeded',
+      details: { retryAfter: 60 },
+    });
+  });
+
   it('resets the counter after the window expires', async () => {
     const middleware = rateLimiter({ windowMs: 60_000, maxRequests: 1 });
 

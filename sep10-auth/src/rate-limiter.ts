@@ -56,10 +56,12 @@ export interface RateLimitStore {
  * window has rolled past we discard the previous bucket and promote current →
  * previous. The effective count is:
  *
- *   prevCount * (elapsed in current bucket / windowMs) + curCount
+ *   prevCount * (1 - elapsedInCurrentBucket / windowMs) + curCount
  *
- * This gives a continuous approximation equivalent to a true sliding window
- * while storing only two integers per key.
+ * That is, the previous bucket is weighted by the fraction of the window that
+ * remains after the current bucket started. This gives a continuous
+ * approximation equivalent to a true sliding window while storing only two
+ * integers per key.
  */
 interface RateLimitEntry {
   /** Start timestamp of the current bucket (ms). */
@@ -199,7 +201,7 @@ function validatePositiveInteger(value: number, optionName: string): void {
  * and a JSON body:
  *
  * ```json
- * { "error": "rate_limit_exceeded", "retryAfter": <seconds> }
+ * { "error": "Too many requests", "code": "rate_limit_exceeded", "details": { "retryAfter": 15 } }
  * ```
  *
  * Unless `standardHeaders` is `false`, every response also carries the IETF
