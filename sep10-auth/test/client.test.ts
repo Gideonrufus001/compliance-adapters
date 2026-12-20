@@ -8,7 +8,7 @@
 import express from 'express';
 import http from 'http';
 import { AddressInfo } from 'net';
-import { Keypair, Networks } from '@stellar/stellar-sdk';
+import { Keypair, Networks, Transaction } from '@stellar/stellar-sdk';
 import { createSep10Router } from '../src/router';
 import { authenticateWithSep10, Sep10ClientError } from '../src/client';
 
@@ -285,6 +285,57 @@ describe('authenticateWithSep10', () => {
       } finally {
         await close();
       }
+    });
+  });
+
+  describe('client domain', () => {
+    it('co-signs the challenge with the client domain signer', async () => {
+      const clientDomainKeypair = Keypair.random();
+      const { url, serverKeypair, close } = await startServer({
+        resolveClientSigningKey: async (domain) => {
+          expect(domain).toBe('wallet.example.com');
+          return clientDomainKeypair.publicKey();
+        },
+      });
+      const client = Keypair.random();
+
+      try {
+        const token = await authenticateWithSep10({
+          authEndpoint: url,
+          keypair: client,
+          homeDomain: HOME_DOMAIN,
+          clientDomain: 'wallet.example.com',
+          signClientDomain: (transactionXdr, networkPassphrase) => {
+            const tx = new Transaction(transactionXdr, networkPassphrase);
+            tx.sign(clientDomainKeypair);
+            return tx.toXDR();
+          },
+          serverAccountId: serverKeypair.publicKey(),
+          networkPassphrase: Networks.TESTNET,
+        });
+
+        expect(typeof token).toBe('string');
+        expect(token.split('.')).toHaveLength(3);
+      } finally {
+        await close();
+      }
+    });
+
+    it('throws when clientDomain is set without signClientDomain', async () => {
+      const client = Keypair.random();
+
+      await expect(
+        authenticateWithSep10({
+          authEndpoint: 'http://localhost:0/auth',
+          keypair: client,
+          homeDomain: HOME_DOMAIN,
+          clientDomain: 'wallet.example.com',
+        }),
+      ).rejects.toMatchObject({
+        name: 'Sep10ClientError',
+        code: 'CLIENT_DOMAIN_SIGNER_REQUIRED',
+        message: 'signClientDomain is required when clientDomain is set',
+      });
     });
   });
 

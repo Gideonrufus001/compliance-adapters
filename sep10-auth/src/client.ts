@@ -51,6 +51,7 @@ export class Sep10ClientError extends Error {
  * | `INVALID_SERVER_SIGNATURE` | The challenge transaction is not signed by the server, or the home/web-auth domain does not match. |
  * | `ACCOUNT_MISMATCH` | The challenge was built for a different account than the one requested. |
  * | `TOKEN_EXCHANGE_FAILED` | The `POST /auth` request returned a non-200 status. |
+ * | `CLIENT_DOMAIN_SIGNER_REQUIRED` | `clientDomain` was provided without a `signClientDomain` callback. |
  *
  * @example
  * ```ts
@@ -70,7 +71,8 @@ export type Sep10ClientErrorCode =
   | 'NETWORK_MISMATCH'
   | 'INVALID_SERVER_SIGNATURE'
   | 'ACCOUNT_MISMATCH'
-  | 'TOKEN_EXCHANGE_FAILED';
+  | 'TOKEN_EXCHANGE_FAILED'
+  | 'CLIENT_DOMAIN_SIGNER_REQUIRED';
 
 /**
  * Options accepted by {@link authenticateWithSep10}.
@@ -110,9 +112,17 @@ export interface AuthenticateWithSep10Options {
    * The wallet's client domain, for the SEP-10 client domain flow where a
    * wallet's client-domain server co-signs the challenge. When set, the
    * challenge is requested with `client_domain=<clientDomain>` and the
-   * keypair co-signs as the client domain signer.
+   * signed challenge is also co-signed by the client domain key via
+   * {@link AuthenticateWithSep10Options.signClientDomain}.
    */
   clientDomain?: string;
+  /**
+   * Co-signs the challenge transaction with the client domain's `SIGNING_KEY`.
+   * Required when {@link AuthenticateWithSep10Options.clientDomain} is set.
+   * Receives the challenge transaction XDR and the active network passphrase,
+   * and must return the signed transaction XDR.
+   */
+  signClientDomain?: (transactionXdr: string, networkPassphrase: string) => Promise<string> | string;
   /**
    * The server's public key (G...). Used to validate the server's signature
    * on the challenge transaction before the client signs it. If omitted,
@@ -186,7 +196,7 @@ export interface AuthenticateWithSep10Options {
  *
  * @example Client-domain flow with a custom fetch and logger
  * ```ts
- * import { Keypair, Networks } from '@stellar/stellar-sdk';
+ * import { Keypair, Networks, Transaction } from '@stellar/stellar-sdk';
  * import { authenticateWithSep10 } from 'sep10-auth';
  *
  * const token = await authenticateWithSep10({
@@ -194,6 +204,10 @@ export interface AuthenticateWithSep10Options {
  *   keypair: Keypair.fromSecret(process.env.CLIENT_SECRET!),
  *   homeDomain: 'anchor.example.com',
  *   clientDomain: 'wallet.example.com',
+ *   signClientDomain: async (transactionXdr, networkPassphrase) => {
+ *     // Sign with the client domain key on your backend.
+ *     return transactionXdr;
+ *   },
  *   serverAccountId: 'G...SERVER_SIGNING_KEY',
  *   networkPassphrase: Networks.PUBLIC,
  *   fetch: myInstrumentedFetch,
@@ -223,6 +237,12 @@ export async function authenticateWithSep10(
 
   if (options.clientDomain) {
     assertBareDomain('clientDomain', options.clientDomain);
+    if (!options.signClientDomain) {
+      throw new Sep10ClientError(
+        'signClientDomain is required when clientDomain is set',
+        'CLIENT_DOMAIN_SIGNER_REQUIRED',
+      );
+    }
   }
 
   const networkPassphrase = options.networkPassphrase ?? Networks.TESTNET;
@@ -325,7 +345,11 @@ export async function authenticateWithSep10(
   // 4. Sign the challenge.
   const tx = new Transaction(challenge.transaction, networkPassphrase);
   tx.sign(options.keypair);
-  const signedXDR = tx.toXDR();
+  let signedXDR = tx.toXDR();
+
+  if (options.clientDomain && options.signClientDomain) {
+    signedXDR = await options.signClientDomain(signedXDR, networkPassphrase);
+  }
 
   // 5. Exchange the signed challenge for a JWT.
   logger.debug('sep10-auth: submitting signed challenge');
