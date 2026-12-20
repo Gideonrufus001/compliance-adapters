@@ -71,11 +71,6 @@ export function parseBearerToken(header: string): ParseBearerTokenResult {
     return { ok: false, reason: 'missing bearer token' };
   }
 
-  // Split on a single space only. RFC 7235 §2.1 says the token68 value is
-  // a single contiguous string, so legitimate Bearer headers are exactly
-  // two whitespace-separated parts. We split on the first space only so that
-  // a token that itself contains spaces is never silently truncated — instead
-  // it produces the correct "malformed" error.
   const spaceIndex = header.indexOf(' ');
   if (spaceIndex === -1) {
     // e.g. "Bearer" with no space at all
@@ -89,15 +84,14 @@ export function parseBearerToken(header: string): ParseBearerTokenResult {
     return { ok: false, reason: 'missing bearer token' };
   }
 
-  // Reject trailing-space-only values and anything with embedded whitespace
-  // (a valid XDR token is a single base64 string with no spaces).
-  const token = rest.trim();
+  // Allow one or more spaces after the scheme (RFC 9110) while still rejecting
+  // tokens that contain inner whitespace.
+  const token = rest.replace(/^ +/, '');
   if (!token) {
     return { ok: false, reason: 'missing bearer token' };
   }
 
-  // A legitimate Bearer token must not contain internal whitespace.
-  if (/\s/.test(rest)) {
+  if (/\s/.test(token)) {
     return { ok: false, reason: 'malformed bearer token' };
   }
 

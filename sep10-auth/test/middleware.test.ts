@@ -45,6 +45,11 @@ describe('parseBearerToken', () => {
     }
   });
 
+  it('allows one or more spaces after the scheme', () => {
+    expect(parseBearerToken('Bearer  abc')).toEqual({ ok: true, token: 'abc' });
+    expect(parseBearerToken('Bearer    abc123token')).toEqual({ ok: true, token: 'abc123token' });
+  });
+
   it('returns ok:false for an empty header string', () => {
     const result = parseBearerToken('');
     expect(result.ok).toBe(false);
