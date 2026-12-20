@@ -578,3 +578,65 @@ describe('verifyChallenge - first operation source must be the client', () => {
     expect(result.address).toBe('');
   });
 });
+
+
+describe('verifyChallenge - explicit time bounds validation (#1193)', () => {
+  const server = Keypair.random();
+  const client = Keypair.random();
+  const homeDomain = 'example.com';
+  const baseOpts = {
+    serverAccountId: server.publicKey(),
+    networkPassphrase: Networks.TESTNET,
+    homeDomains: homeDomain,
+    webAuthDomain: homeDomain,
+  };
+
+  async function signedForWindow(minTime: number, maxTime: number) {
+    const account = new Account(server.publicKey(), '-1');
+    const tx = new TransactionBuilder(account, {
+      fee: '100',
+      networkPassphrase: Networks.TESTNET,
+      timebounds: { minTime, maxTime },
+    })
+      .addOperation(Operation.manageData({ name: `${homeDomain} auth`, value: randomBytes(48).toString('base64'), source: client.publicKey() }))
+      .addOperation(Operation.manageData({ name: 'web_auth_domain', value: homeDomain, source: server.publicKey() }))
+      .build();
+    tx.sign(server);
+    tx.sign(client);
+    return { xdr: tx.toXDR(), minTime, maxTime };
+  }
+
+  it('accepts an in-range challenge', async () => {
+    const nowSec = 1_700_000_000;
+    const { xdr } = await signedForWindow(nowSec - 10, nowSec + 100);
+    const result = await verifyChallenge(xdr, { ...baseOpts, now: () => nowSec * 1000 });
+    expect(result.valid).toBe(true);
+  });
+
+  it('rejects an early challenge outside tolerance', async () => {
+    const nowSec = 1_700_000_000;
+    const { xdr } = await signedForWindow(nowSec + 1000, nowSec + 2000);
+    const result = await verifyChallenge(xdr, { ...baseOpts, now: () => nowSec * 1000, clockSkewToleranceSec: 30 });
+    expect(result.valid).toBe(false);
+    expect(result.errorCode).toBe('CHALLENGE_EXPIRED');
+  });
+
+  it('rejects a late challenge outside tolerance', async () => {
+    const nowSec = 1_700_000_000;
+    const { xdr } = await signedForWindow(nowSec - 2000, nowSec - 1000);
+    const result = await verifyChallenge(xdr, { ...baseOpts, now: () => nowSec * 1000, clockSkewToleranceSec: 30 });
+    expect(result.valid).toBe(false);
+    expect(result.errorCode).toBe('CHALLENGE_EXPIRED');
+  });
+
+  it('accepts an early/late challenge within tolerance', async () => {
+    const nowSec = 1_700_000_000;
+    const early = await signedForWindow(nowSec + 100, nowSec + 400);
+    const earlyRes = await verifyChallenge(early.xdr, { ...baseOpts, now: () => nowSec * 1000, clockSkewToleranceSec: 500 });
+    expect(earlyRes.valid).toBe(true);
+
+    const late = await signedForWindow(nowSec - 1000, nowSec - 400);
+    const lateRes = await verifyChallenge(late.xdr, { ...baseOpts, now: () => nowSec * 1000, clockSkewToleranceSec: 500 });
+    expect(lateRes.valid).toBe(true);
+  });
+});
