@@ -1,6 +1,6 @@
 ///<reference types="jest" />
 import { randomBytes } from 'crypto';
-import { Account, Keypair, Networks, Operation, Transaction, TransactionBuilder } from '@stellar/stellar-sdk';
+import { Account, Keypair, MuxedAccount, Networks, Operation, Transaction, TransactionBuilder, WebAuth } from '@stellar/stellar-sdk';
 import { generateChallenge } from '../src/challenge';
 import { verifyChallenge, VerifyErrorCode } from '../src/verify';
 
@@ -638,5 +638,43 @@ describe('verifyChallenge - explicit time bounds validation (#1193)', () => {
     const late = await signedForWindow(nowSec - 1000, nowSec - 400);
     const lateRes = await verifyChallenge(late.xdr, { ...baseOpts, now: () => nowSec * 1000, clockSkewToleranceSec: 500 });
     expect(lateRes.valid).toBe(true);
+  });
+});
+
+
+describe('verifyChallenge - account fields (#1190)', () => {
+  const server = Keypair.random();
+  const homeDomain = 'example.com';
+  const opts = {
+    serverAccountId: server.publicKey(),
+    networkPassphrase: Networks.TESTNET,
+    homeDomains: homeDomain,
+    webAuthDomain: homeDomain,
+  };
+
+  it('populates account/baseAccount for a G... login and omits muxedId', async () => {
+    const client = Keypair.random();
+    const challenge = WebAuth.buildChallengeTx(server, client.publicKey(), homeDomain, 300, Networks.TESTNET, homeDomain);
+    const tx = new Transaction(challenge, Networks.TESTNET);
+    tx.sign(client);
+    const result = await verifyChallenge(tx.toXDR(), opts);
+    expect(result.valid).toBe(true);
+    expect(result.account).toBe(client.publicKey());
+    expect(result.baseAccount).toBe(client.publicKey());
+    expect(result.muxedId).toBeUndefined();
+  });
+
+  it('populates account/baseAccount/muxedId for an M... login', async () => {
+    const base = Keypair.random();
+    const muxed = new MuxedAccount(base.publicKey(), '12345');
+    const mAddress = muxed.accountId();
+    const challenge = WebAuth.buildChallengeTx(server, mAddress, homeDomain, 300, Networks.TESTNET, homeDomain);
+    const tx = new Transaction(challenge, Networks.TESTNET);
+    tx.sign(base);
+    const result = await verifyChallenge(tx.toXDR(), opts);
+    expect(result.valid).toBe(true);
+    expect(result.account).toBe(mAddress);
+    expect(result.baseAccount).toBe(base.publicKey());
+    expect(result.muxedId).toBe('12345');
   });
 });

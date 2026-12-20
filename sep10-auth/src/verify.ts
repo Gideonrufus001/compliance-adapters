@@ -533,6 +533,9 @@ export async function verifyChallenge(
       return {
         valid: true,
         address: clientAccountID,
+        account: clientAccountID,
+        baseAccount,
+        ...(muxed ? { muxedId: muxed.id() } : {}),
         jti: tx.hash().toString('hex'),
         ...(clientDomain ? { clientDomain } : {}),
       };
