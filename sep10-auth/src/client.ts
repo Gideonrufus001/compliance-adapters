@@ -306,7 +306,30 @@ export async function authenticateWithSep10(
     );
   }
 
-  const challenge = (await getRes.json()) as { transaction: string; network_passphrase: string };
+  let challengeBody: unknown;
+  try {
+    challengeBody = await getRes.json();
+  } catch (error) {
+    throw new Sep10ClientError(
+      `Challenge response was not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+      'CHALLENGE_REQUEST_FAILED',
+    );
+  }
+
+  if (
+    !challengeBody ||
+    typeof challengeBody !== 'object' ||
+    typeof (challengeBody as { transaction?: unknown }).transaction !== 'string' ||
+    (challengeBody as { transaction: string }).transaction.length === 0 ||
+    typeof (challengeBody as { network_passphrase?: unknown }).network_passphrase !== 'string'
+  ) {
+    throw new Sep10ClientError(
+      'Challenge response is missing required string fields: transaction, network_passphrase',
+      'CHALLENGE_REQUEST_FAILED',
+    );
+  }
+
+  const challenge = challengeBody as { transaction: string; network_passphrase: string };
 
   // 2. Validate the network passphrase.
   if (challenge.network_passphrase !== networkPassphrase) {
@@ -375,7 +398,29 @@ export async function authenticateWithSep10(
     );
   }
 
-  const result = (await postRes.json()) as { token: string };
+  let resultBody: unknown;
+  try {
+    resultBody = await postRes.json();
+  } catch (error) {
+    throw new Sep10ClientError(
+      `Token response was not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+      'TOKEN_EXCHANGE_FAILED',
+    );
+  }
+
+  if (
+    !resultBody ||
+    typeof resultBody !== 'object' ||
+    typeof (resultBody as { token?: unknown }).token !== 'string' ||
+    (resultBody as { token: string }).token.length === 0
+  ) {
+    throw new Sep10ClientError(
+      'Token response is missing required string field: token',
+      'TOKEN_EXCHANGE_FAILED',
+    );
+  }
+
+  const result = resultBody as { token: string };
   logger.info('sep10-auth: authentication successful', { account });
   return result.token;
 }

@@ -286,6 +286,65 @@ describe('authenticateWithSep10', () => {
         await close();
       }
     });
+
+    it('throws Sep10ClientError when challenge response is not valid JSON', async () => {
+      const client = Keypair.random();
+      const fetchFn = jest.fn().mockResolvedValue({
+        ok: true,
+        json: async () => {
+          throw new SyntaxError('Unexpected token <');
+        },
+      } as unknown as Response);
+
+      await expect(
+        authenticateWithSep10({
+          authEndpoint: 'https://anchor.example.com/auth',
+          keypair: client,
+          homeDomain: HOME_DOMAIN,
+          serverAccountId: Keypair.random().publicKey(),
+          fetch: fetchFn as unknown as typeof fetch,
+        }),
+      ).rejects.toMatchObject({
+        code: 'CHALLENGE_REQUEST_FAILED',
+        name: 'Sep10ClientError',
+      });
+    });
+
+    it('throws Sep10ClientError when token response is missing token', async () => {
+      const { url, serverKeypair, close } = await startServer();
+      const client = Keypair.random();
+      const realFetch = globalThis.fetch;
+
+      try {
+        const fetchFn = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const res = await realFetch(input, init);
+          if (init?.method === 'POST') {
+            return {
+              ok: true,
+              json: async () => ({ not_token: 'oops' }),
+            } as unknown as Response;
+          }
+          return res;
+        });
+
+        await expect(
+          authenticateWithSep10({
+            authEndpoint: url,
+            keypair: client,
+            homeDomain: HOME_DOMAIN,
+            serverAccountId: serverKeypair.publicKey(),
+            networkPassphrase: Networks.TESTNET,
+            fetch: fetchFn as unknown as typeof fetch,
+          }),
+        ).rejects.toMatchObject({
+          code: 'TOKEN_EXCHANGE_FAILED',
+          name: 'Sep10ClientError',
+          message: 'Token response is missing required string field: token',
+        });
+      } finally {
+        await close();
+      }
+    });
   });
 
   describe('client domain', () => {
