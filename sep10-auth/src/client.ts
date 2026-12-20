@@ -6,7 +6,7 @@
 import { Keypair, Networks, Transaction, WebAuth, StellarToml } from '@stellar/stellar-sdk';
 import { type Logger, noopLogger } from '@compliance-adapters/logger';
 import { isValidStellarAddress } from '@compliance-adapters/shared';
-import { assertBareDomain } from './challenge';
+import { assertBareDomain, warnIfDefaultNetworkPassphrase } from './challenge';
 
 /**
  * Thrown by {@link authenticateWithSep10} when any step of the client flow
@@ -225,6 +225,7 @@ export async function authenticateWithSep10(
     assertBareDomain('clientDomain', options.clientDomain);
   }
 
+  warnIfDefaultNetworkPassphrase(options.networkPassphrase, 'authenticateWithSep10', logger);
   const networkPassphrase = options.networkPassphrase ?? Networks.TESTNET;
   const fetchFn = options.fetch ?? globalThis.fetch;
   const account = options.keypair.publicKey();

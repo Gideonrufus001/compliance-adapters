@@ -292,6 +292,24 @@ export interface GeneratedChallenge {
 const DEFAULT_HOME_DOMAIN = 'localhost:3000';
 const DEFAULT_TIMEOUT_SECONDS = 900;
 
+let warnedDefaultNetworkPassphrase = false;
+
+export function warnIfDefaultNetworkPassphrase(
+  networkPassphrase: string | undefined,
+  context: string,
+  logger?: Pick<Logger, 'warn'>,
+): void {
+  if (networkPassphrase != null || warnedDefaultNetworkPassphrase) return;
+  if (process.env.NODE_ENV !== 'production') return;
+  warnedDefaultNetworkPassphrase = true;
+  const target = logger ?? console;
+  target.warn(
+    `sep10-auth: ${context} is using the default network passphrase (Networks.TESTNET). ` +
+      'Set networkPassphrase explicitly for non-testnet deployments.',
+    { networkPassphrase: Networks.TESTNET },
+  );
+}
+
 /** Accepts a `G...` account or a muxed `M...` account as the SEP-10 client account. */
 function isValidClientAddress(address: string): boolean {
   return isValidStellarAddress(address) || StrKey.isValidMed25519PublicKey(address);
@@ -359,6 +377,7 @@ export function generateChallenge(
     throw new InvalidMemoError(options.memo);
   }
 
+  warnIfDefaultNetworkPassphrase(options.networkPassphrase, 'generateChallenge', logger);
   const networkPassphrase = options.networkPassphrase ?? Networks.TESTNET;
   const timeoutSeconds = options.timeoutSec ?? options.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS;
   if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0 || timeoutSeconds > MAX_TIMEOUT_SECONDS) {

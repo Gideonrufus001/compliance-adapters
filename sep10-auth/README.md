@@ -31,6 +31,8 @@ fill in the `SEP10_*` variables before running the package locally:
 
 See the comments in `.env.example` for allowed values and testnet guidance.
 
+> **Note:** When `networkPassphrase` is omitted, sep10-auth defaults to `Networks.TESTNET` and logs a one-time warning in production. Always set `networkPassphrase` explicitly for non-testnet deployments.
+
 ## Which SEP covers which account type
 
 | Account type | Standard | API |

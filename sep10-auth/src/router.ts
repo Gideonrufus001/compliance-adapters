@@ -12,6 +12,7 @@ import {
   InvalidDomainError,
   InvalidMemoError,
   assertBareDomain,
+  warnIfDefaultNetworkPassphrase,
 } from './challenge';
 import { verifyChallenge, AccountLoader } from './verify';
 import { issueJwt } from './jwt';
@@ -158,6 +159,7 @@ export function createSep10Router(options: Sep10RouterOptions): Router {
     throw new Error('sep10-auth: either jwtSecret or issueToken must be provided');
   }
 
+  warnIfDefaultNetworkPassphrase(options.networkPassphrase, 'createSep10Router', logger);
   const networkPassphrase = options.networkPassphrase ?? Networks.TESTNET;
   const maxTransactionLength = options.maxTransactionLength ?? DEFAULT_MAX_TRANSACTION_LENGTH;
   // Cache the configured resolver so repeated challenges for the same wallet
