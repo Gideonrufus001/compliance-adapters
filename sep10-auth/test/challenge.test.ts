@@ -4,6 +4,7 @@ import {
   InvalidClientAddressError,
   InvalidDomainError,
   InvalidMemoError,
+  InvalidTimeoutError,
   resolveHomeDomain,
   ServerKeypairCannotSignError,
   UnknownHomeDomainError,
@@ -189,6 +190,12 @@ describe('generateChallenge', () => {
       ).toThrow(InvalidDomainError);
     },
   );
+
+  it('rejects a fractional timeoutSec with InvalidTimeoutError', () => {
+    expect(() =>
+      generateChallenge(Keypair.random().publicKey(), Keypair.random(), { timeoutSec: 1.5 }),
+    ).toThrow(InvalidTimeoutError);
+  });
 
   it('rejects a non-bare webAuthDomain', () => {
     expect(() =>
