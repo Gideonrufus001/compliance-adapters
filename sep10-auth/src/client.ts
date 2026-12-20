@@ -258,20 +258,22 @@ export async function authenticateWithSep10(
   }
 
   // 1. Fetch the challenge.
-  const params = new URLSearchParams({ account, home_domain: homeDomain });
+  const challengeUrl = new URL(options.authEndpoint);
+  challengeUrl.searchParams.set('account', account);
+  challengeUrl.searchParams.set('home_domain', homeDomain);
   if (options.clientDomain) {
-    params.set('client_domain', options.clientDomain);
+    challengeUrl.searchParams.set('client_domain', options.clientDomain);
   }
   if (options.memo) {
-    params.set('memo', options.memo);
+    challengeUrl.searchParams.set('memo', options.memo);
   }
 
-  const challengeUrl = `${options.authEndpoint}?${params.toString()}`;
-  logger.debug('sep10-auth: fetching challenge', { challengeUrl, account });
+  const challengeUrlString = challengeUrl.toString();
+  logger.debug('sep10-auth: fetching challenge', { challengeUrl: challengeUrlString, account });
 
   let getRes: Response;
   try {
-    getRes = await fetchFn(challengeUrl);
+    getRes = await fetchFn(challengeUrlString);
   } catch (error) {
     throw new Sep10ClientError(
       `Challenge request failed: ${error instanceof Error ? error.message : String(error)}`,
