@@ -46,6 +46,7 @@ Example:
 | `missing_transaction`       | 400  | router `POST`   | Required `transaction` body field is absent                             |
 | `transaction_too_large`     | 400  | router `POST`   | `transaction` XDR exceeds the configured `maxTransactionLength`         |
 | `invalid_transaction`       | 400  | router `POST`   | Challenge XDR failed SEP-10 verification                                |
+| `account_load_failed`       | 503  | router/middleware | Account loader could not fetch the client account                     |
 
 ## Client usage
 

@@ -290,6 +290,17 @@ describe('createSep10Router', () => {
         code: 'account_load_failed',
       });
     });
+
+    it('does not leak internal verification errors to clients (#1192)', async () => {
+      const { app } = makeApp();
+      const res = await request(app).post('/auth').send({ transaction: 'not-xdr' });
+      expect(res.status).toBe(400);
+      expect(res.body).toEqual({
+        error: 'invalid challenge transaction',
+        code: 'invalid_transaction',
+      });
+      expect(JSON.stringify(res.body)).not.toContain('sep10-auth:');
+    });
   });
 
   describe('rate limiting', () => {
