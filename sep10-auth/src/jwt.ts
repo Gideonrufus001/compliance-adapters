@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { createHash, createHmac } from 'crypto';
+import { createHash, createHmac, randomUUID } from 'crypto';
 
 export interface IssueJwtOptions {
   /** HMAC secret used to sign the token (HS256). */
@@ -14,7 +14,7 @@ export interface IssueJwtOptions {
   subject: string;
   /** Token lifetime in seconds. @default 86400 */
   expiresInSeconds?: number;
-  /** The `jti` claim. Defaults to the SHA-256 hex digest of `jtiSource`. */
+  /** The `jti` claim. Defaults to a random UUID when `jtiSource` is not provided. */
   jtiSource?: string;
   /** The wallet's client domain, copied into the `client_domain` claim when set. */
   clientDomain?: string;
@@ -51,9 +51,9 @@ export function issueJwt(options: IssueJwtOptions): string {
     sub: options.subject,
     iat,
     exp: iat + (options.expiresInSeconds ?? DEFAULT_EXPIRES_IN_SECONDS),
-    jti: createHash('sha256')
-      .update(options.jtiSource ?? `${options.subject}:${iat}`)
-      .digest('hex'),
+    jti: options.jtiSource
+      ? createHash('sha256').update(options.jtiSource).digest('hex')
+      : randomUUID(),
   };
   if (options.clientDomain) {
     claims.client_domain = options.clientDomain;

@@ -321,4 +321,32 @@ describe('issueJwt', () => {
       }),
     );
   });
+
+  it('issues unique jti values by default when tokens are issued in the same second', () => {
+    const options = {
+      secret: 'test-secret-value-that-is-long-enough',
+      issuer: 'https://example.com',
+      subject: 'GABC',
+      now: 1_000_000,
+    };
+    const a = issueJwt(options);
+    const b = issueJwt(options);
+    const claimsA = decodeJwt(a).claims;
+    const claimsB = decodeJwt(b).claims;
+    expect(claimsA.jti).toEqual(expect.any(String));
+    expect(claimsA.jti).not.toBe(claimsB.jti);
+  });
+
+  it('uses deterministic jti when jtiSource is provided', () => {
+    const options = {
+      secret: 'test-secret-value-that-is-long-enough',
+      issuer: 'https://example.com',
+      subject: 'GABC',
+      now: 1_000_000,
+      jtiSource: 'stable-source',
+    };
+    const a = decodeJwt(issueJwt(options)).claims.jti;
+    const b = decodeJwt(issueJwt(options)).claims.jti;
+    expect(a).toBe(b);
+  });
 });
