@@ -52,6 +52,7 @@ export class Sep10ClientError extends Error {
  * | `ACCOUNT_MISMATCH` | The challenge was built for a different account than the one requested. |
  * | `TOKEN_EXCHANGE_FAILED` | The `POST /auth` request returned a non-200 status. |
  * | `CLIENT_DOMAIN_SIGNER_REQUIRED` | `clientDomain` was provided without a `signClientDomain` callback. |
+ * | `TIMEOUT` | A challenge or token exchange request exceeded the configured timeout. |
  *
  * @example
  * ```ts
@@ -72,7 +73,8 @@ export type Sep10ClientErrorCode =
   | 'INVALID_SERVER_SIGNATURE'
   | 'ACCOUNT_MISMATCH'
   | 'TOKEN_EXCHANGE_FAILED'
-  | 'CLIENT_DOMAIN_SIGNER_REQUIRED';
+  | 'CLIENT_DOMAIN_SIGNER_REQUIRED'
+  | 'TIMEOUT';
 
 /**
  * Options accepted by {@link authenticateWithSep10}.
@@ -151,6 +153,15 @@ export interface AuthenticateWithSep10Options {
    * when you need to customise headers, timeouts, etc.
    */
   fetch?: typeof globalThis.fetch;
+  /**
+   * Request timeout in milliseconds for each HTTP request.
+   * @default 10000
+   */
+  timeoutMs?: number;
+  /**
+   * Abort signal to cancel the authentication flow.
+   */
+  signal?: AbortSignal;
   /** Injectable logger (`debug` / `info` / `warn` / `error`). */
   logger?: Logger;
 }
@@ -218,6 +229,51 @@ export interface AuthenticateWithSep10Options {
  * @throws {@link Sep10ClientError} on any failure, with a stable `code` field
  *   identifying the failure category.
  */
+async function fetchWithTimeout(
+  fetchFn: typeof globalThis.fetch,
+  input: string,
+  init: RequestInit | undefined,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+): Promise<Response> {
+  if ((timeoutMs <= 0 || !Number.isFinite(timeoutMs)) && !signal) {
+    return fetchFn(input, init);
+  }
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer =
+    timeoutMs > 0 && Number.isFinite(timeoutMs)
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : undefined;
+  const onAbort = () => {
+    controller.abort(signal?.reason);
+  };
+
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+
+  try {
+    return await fetchFn(input, { ...(init ?? {}), signal: controller.signal });
+  } catch (error) {
+    if (timedOut) {
+      throw new Sep10ClientError(`Request timed out after ${timeoutMs}ms`, 'TIMEOUT');
+    }
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
 export async function authenticateWithSep10(
   options: AuthenticateWithSep10Options,
 ): Promise<string> {
@@ -247,6 +303,7 @@ export async function authenticateWithSep10(
 
   const networkPassphrase = options.networkPassphrase ?? Networks.TESTNET;
   const fetchFn = options.fetch ?? globalThis.fetch;
+  const timeoutMs = options.timeoutMs ?? 10_000;
   const account = options.keypair.publicKey();
 
   // Resolve the server's signing key, either from the option or stellar.toml.
@@ -291,8 +348,9 @@ export async function authenticateWithSep10(
 
   let getRes: Response;
   try {
-    getRes = await fetchFn(challengeUrl);
+    getRes = await fetchWithTimeout(fetchFn, challengeUrl, undefined, timeoutMs, options.signal);
   } catch (error) {
+    if (error instanceof Sep10ClientError) throw error;
     throw new Sep10ClientError(
       `Challenge request failed: ${error instanceof Error ? error.message : String(error)}`,
       'CHALLENGE_REQUEST_FAILED',
@@ -378,12 +436,19 @@ export async function authenticateWithSep10(
   logger.debug('sep10-auth: submitting signed challenge');
   let postRes: Response;
   try {
-    postRes = await fetchFn(options.authEndpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ transaction: signedXDR }),
-    });
+    postRes = await fetchWithTimeout(
+      fetchFn,
+      options.authEndpoint,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transaction: signedXDR }),
+      },
+      timeoutMs,
+      options.signal,
+    );
   } catch (error) {
+    if (error instanceof Sep10ClientError) throw error;
     throw new Sep10ClientError(
       `Token exchange failed: ${error instanceof Error ? error.message : String(error)}`,
       'TOKEN_EXCHANGE_FAILED',

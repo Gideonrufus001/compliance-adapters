@@ -345,6 +345,68 @@ describe('authenticateWithSep10', () => {
         await close();
       }
     });
+
+    it('throws Sep10ClientError with TIMEOUT when a request times out', async () => {
+      const client = Keypair.random();
+      const fetchFn = jest.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('Aborted', 'AbortError')),
+            { once: true },
+          );
+        });
+      });
+
+      await expect(
+        authenticateWithSep10({
+          authEndpoint: 'https://anchor.example.com/auth',
+          keypair: client,
+          homeDomain: HOME_DOMAIN,
+          serverAccountId: Keypair.random().publicKey(),
+          fetch: fetchFn as unknown as typeof fetch,
+          timeoutMs: 5,
+        }),
+      ).rejects.toMatchObject({
+        code: 'TIMEOUT',
+        name: 'Sep10ClientError',
+      });
+    });
+
+    it('passes AbortSignal through to fetch requests', async () => {
+      const client = Keypair.random();
+      const controller = new AbortController();
+      controller.abort();
+      const fetchFn = jest.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+        return new Promise((_resolve, reject) => {
+          if (init?.signal?.aborted) {
+            reject(new DOMException('Aborted', 'AbortError'));
+            return;
+          }
+          init?.signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('Aborted', 'AbortError')),
+            { once: true },
+          );
+        });
+      });
+
+      await expect(
+        authenticateWithSep10({
+          authEndpoint: 'https://anchor.example.com/auth',
+          keypair: client,
+          homeDomain: HOME_DOMAIN,
+          serverAccountId: Keypair.random().publicKey(),
+          fetch: fetchFn as unknown as typeof fetch,
+          signal: controller.signal,
+          timeoutMs: 0,
+        }),
+      ).rejects.toBeInstanceOf(Sep10ClientError);
+
+      expect(fetchFn).toHaveBeenCalled();
+      const init = fetchFn.mock.calls[0][1] as RequestInit;
+      expect(init.signal).toBeDefined();
+    });
   });
 
   describe('client domain', () => {
