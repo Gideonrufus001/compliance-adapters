@@ -17,7 +17,7 @@ function makeApp(overrides: Partial<Parameters<typeof createSep10Router>[0]> = {
       serverKeypair,
       homeDomain: HOME_DOMAIN,
       networkPassphrase: Networks.TESTNET,
-      jwtSecret: 'test-secret',
+      jwtSecret: 'test-secret-that-is-at-least-32-bytes-long',
       ...overrides,
     }),
   );
@@ -48,12 +48,22 @@ describe('createSep10Router', () => {
       ).toThrow(/jwtSecret or issueToken/);
     });
 
+    it('throws when jwtSecret is shorter than 32 bytes', () => {
+      expect(() =>
+        createSep10Router({
+          serverKeypair: Keypair.random(),
+          homeDomain: HOME_DOMAIN,
+          jwtSecret: 'too-short',
+        }),
+      ).toThrow(/at least 32 bytes/);
+    });
+
     it('throws when the server keypair cannot sign', () => {
       expect(() =>
         createSep10Router({
           serverKeypair: Keypair.fromPublicKey(Keypair.random().publicKey()),
           homeDomain: HOME_DOMAIN,
-          jwtSecret: 's',
+          jwtSecret: 'test-secret-that-is-at-least-32-bytes-long',
         }),
       ).toThrow(/sign/);
     });
@@ -63,7 +73,7 @@ describe('createSep10Router', () => {
         createSep10Router({
           serverKeypair: Keypair.random(),
           homeDomain: 'https://example.com',
-          jwtSecret: 's',
+          jwtSecret: 'test-secret-that-is-at-least-32-bytes-long',
         }),
       ).toThrow(/bare domain/);
     });
@@ -175,7 +185,7 @@ describe('createSep10Router', () => {
       expect(claims.exp - claims.iat).toBe(86400);
       const [h, c] = res.body.token.split('.');
       expect(signature).toBe(
-        createHmac('sha256', 'test-secret').update(`${h}.${c}`).digest().toString('base64url'),
+        createHmac('sha256', 'test-secret-that-is-at-least-32-bytes-long').update(`${h}.${c}`).digest().toString('base64url'),
       );
     });
 
@@ -303,7 +313,7 @@ describe('createSep10Router', () => {
 describe('issueJwt', () => {
   it('includes client_domain and honours expiresInSeconds and now', () => {
     const token = issueJwt({
-      secret: 's',
+      secret: 'test-secret-that-is-at-least-32-bytes-long',
       issuer: 'https://example.com',
       subject: 'GABC',
       expiresInSeconds: 60,
@@ -348,5 +358,15 @@ describe('issueJwt', () => {
     const a = decodeJwt(issueJwt(options)).claims.jti;
     const b = decodeJwt(issueJwt(options)).claims.jti;
     expect(a).toBe(b);
+  });
+
+  it('rejects secrets shorter than 32 bytes', () => {
+    expect(() =>
+      issueJwt({
+        secret: 'short',
+        issuer: 'https://example.com',
+        subject: 'GABC',
+      }),
+    ).toThrow(/at least 32 bytes/);
   });
 });

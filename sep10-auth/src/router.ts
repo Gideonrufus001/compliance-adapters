@@ -14,7 +14,7 @@ import {
   assertBareDomain,
 } from './challenge';
 import { verifyChallenge, AccountLoader } from './verify';
-import { issueJwt } from './jwt';
+import { assertJwtSecret, issueJwt } from './jwt';
 import { rateLimiter, RateLimiterOptions } from './rate-limiter';
 import { makeErrorBody } from './errors';
 import {
@@ -156,6 +156,9 @@ export function createSep10Router(options: Sep10RouterOptions): Router {
   }
   if (!options.issueToken && !options.jwtSecret) {
     throw new Error('sep10-auth: either jwtSecret or issueToken must be provided');
+  }
+  if (options.jwtSecret !== undefined) {
+    assertJwtSecret(options.jwtSecret);
   }
 
   const networkPassphrase = options.networkPassphrase ?? Networks.TESTNET;
