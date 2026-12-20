@@ -74,6 +74,13 @@ export interface RevocationStore {
 
 export function createMemoryRevocationStore(): RevocationStore {
   const revoked = new Map<string, number>();
+  const prune = (now: number = Date.now()): void => {
+    for (const [key, exp] of revoked) {
+      if (exp * 1000 <= now) {
+        revoked.delete(key);
+      }
+    }
+  };
   return {
     isRevoked(jti: string): boolean {
       const exp = revoked.get(jti);
@@ -85,6 +92,10 @@ export function createMemoryRevocationStore(): RevocationStore {
       return true;
     },
     revoke(jti: string, exp: number): void {
+      prune();
+      if (exp * 1000 <= Date.now()) {
+        return;
+      }
       revoked.set(jti, exp);
     },
   };
