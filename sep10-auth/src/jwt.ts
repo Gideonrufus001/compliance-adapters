@@ -24,6 +24,13 @@ export interface IssueJwtOptions {
 
 const DEFAULT_EXPIRES_IN_SECONDS = 24 * 60 * 60;
 
+function assertPositiveInteger(name: string, value: number): number {
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new Error(`sep10-auth: ${name} must be a positive integer`);
+  }
+  return value;
+}
+
 function base64url(input: Buffer | string): string {
   return Buffer.from(input).toString('base64url');
 }
@@ -46,11 +53,15 @@ function base64url(input: Buffer | string): string {
  */
 export function issueJwt(options: IssueJwtOptions): string {
   const iat = Math.floor((options.now ?? Date.now()) / 1000);
+  const expiresInSeconds = assertPositiveInteger(
+    'expiresInSeconds',
+    options.expiresInSeconds ?? DEFAULT_EXPIRES_IN_SECONDS,
+  );
   const claims: Record<string, unknown> = {
     iss: options.issuer,
     sub: options.subject,
     iat,
-    exp: iat + (options.expiresInSeconds ?? DEFAULT_EXPIRES_IN_SECONDS),
+    exp: iat + expiresInSeconds,
     jti: createHash('sha256')
       .update(options.jtiSource ?? `${options.subject}:${iat}`)
       .digest('hex'),
