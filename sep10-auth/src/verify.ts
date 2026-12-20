@@ -163,6 +163,7 @@ export type VerifyErrorCode =
   | 'WRONG_SIGNER'
   | 'WRONG_DOMAIN'
   | 'MEMO_MISMATCH'
+  | 'ACCOUNT_LOAD_FAILED'
   | 'UNKNOWN';
 
 /**
@@ -448,8 +449,8 @@ export async function verifyChallenge(
           return {
             valid: false,
             address: '',
-            error: `sep10-auth: accountLoader failed: ${loadError instanceof Error ? loadError.message : String(loadError)}`,
-            errorCode: 'UNKNOWN',
+            error: 'sep10-auth: failed to load client account',
+            errorCode: 'ACCOUNT_LOAD_FAILED',
           };
         }
 

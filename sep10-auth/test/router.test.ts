@@ -273,6 +273,23 @@ describe('createSep10Router', () => {
 
       expect(res.status).toBe(500);
     });
+
+    it('returns 503 with stable code when accountLoader fails (#1191)', async () => {
+      const { app } = makeApp({
+        accountLoader: async () => {
+          throw new Error('Horizon unreachable');
+        },
+      });
+      const signed = await signedChallenge(app, Keypair.random());
+
+      const res = await request(app).post('/auth').send({ transaction: signed });
+
+      expect(res.status).toBe(503);
+      expect(res.body).toEqual({
+        error: 'account lookup unavailable',
+        code: 'account_load_failed',
+      });
+    });
   });
 
   describe('rate limiting', () => {

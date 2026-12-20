@@ -678,3 +678,46 @@ describe('verifyChallenge - account fields (#1190)', () => {
     expect(result.muxedId).toBe('12345');
   });
 });
+
+
+describe('verifyChallenge - accountLoader outages (#1191)', () => {
+  const server = Keypair.random();
+  const client = Keypair.random();
+  const homeDomain = 'example.com';
+
+  async function signed() {
+    const challenge = WebAuth.buildChallengeTx(server, client.publicKey(), homeDomain, 300, Networks.TESTNET, homeDomain);
+    const tx = new Transaction(challenge, Networks.TESTNET);
+    tx.sign(client);
+    return tx.toXDR();
+  }
+
+  it('returns ACCOUNT_LOAD_FAILED when accountLoader throws', async () => {
+    const xdr = await signed();
+    const result = await verifyChallenge(xdr, {
+      serverAccountId: server.publicKey(),
+      networkPassphrase: Networks.TESTNET,
+      homeDomains: homeDomain,
+      webAuthDomain: homeDomain,
+      accountLoader: async () => {
+        throw new Error('Horizon unreachable');
+      },
+    });
+    expect(result.valid).toBe(false);
+    expect(result.errorCode).toBe('ACCOUNT_LOAD_FAILED');
+    expect(result.error).toBe('sep10-auth: failed to load client account');
+  });
+
+  it('keeps missing account as normal master-key flow', async () => {
+    const xdr = await signed();
+    const result = await verifyChallenge(xdr, {
+      serverAccountId: server.publicKey(),
+      networkPassphrase: Networks.TESTNET,
+      homeDomains: homeDomain,
+      webAuthDomain: homeDomain,
+      accountLoader: async () => null,
+    });
+    expect(result.valid).toBe(true);
+    expect(result.address).toBe(client.publicKey());
+  });
+});
