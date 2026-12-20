@@ -324,7 +324,6 @@ describe('rateLimiter', () => {
 
     it('maxKeys cap is exposed via rateLimiter options', async () => {
       const middleware = rateLimiter({ windowMs: 60_000, maxRequests: 2, maxKeys: 2 });
-      const now = Date.now();
 
       // key 'a' — 2 requests, hits the limit
       const reqA = mockRequest({ ip: '1.1.1.1' });
@@ -343,6 +342,22 @@ describe('rateLimiter', () => {
       const resA2 = mockResponse();
       await invokeMiddleware(middleware, reqA, resA2, next);
       expect(resA2.status).not.toHaveBeenCalled();
+    });
+
+    it('sweeps expired entries using the shortest active window', () => {
+      const store = new InMemoryRateLimitStore();
+      const now = Date.now();
+
+      store.consume('long', now, 3_600_000, 100);
+      store.consume('short', now, 10_000, 100);
+
+      expect((store as any).store.has('short')).toBe(true);
+      expect((store as any).store.has('long')).toBe(true);
+
+      jest.advanceTimersByTime(20_001);
+
+      expect((store as any).store.has('short')).toBe(false);
+      expect((store as any).store.has('long')).toBe(true);
     });
   });
 
