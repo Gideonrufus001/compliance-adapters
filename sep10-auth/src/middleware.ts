@@ -444,9 +444,17 @@ export function createSep10Middleware(options: Sep10MiddlewareOptions): RequestH
   // ── Request handler ─────────────────────────────────────────────────────────
 
   return async (req, res, next) => {
-    const rawToken: ParseBearerTokenResult = options.getToken
-      ? parseCustomToken(options.getToken(req))
-      : parseBearerToken(req.header('Authorization') ?? '');
+    let rawToken: ParseBearerTokenResult;
+    try {
+      rawToken = options.getToken
+        ? parseCustomToken(options.getToken(req))
+        : parseBearerToken(req.header('Authorization') ?? '');
+    } catch (error) {
+      // A throwing custom extractor is forwarded to Express error handling instead of
+      // leaking as an unhandled rejection from this async middleware.
+      next(error);
+      return;
+    }
 
     // Use verifyRequestHeaders with the already-parsed token by constructing a
     // synthetic headers object, or delegate directly to the header-based path.

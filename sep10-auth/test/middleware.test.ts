@@ -615,4 +615,21 @@ describe('createSep10Middleware - custom token extractor (#772)', () => {
     expect(spy).toHaveBeenCalledWith('abc', expect.anything());
     spy.mockRestore();
   });
+
+  it('forwards getToken errors to next instead of throwing', async () => {
+    const error = new Error('boom');
+    const middleware = createSep10Middleware({
+      ...options,
+      getToken: () => {
+        throw error;
+      },
+    });
+    const res = makeRes();
+    const next = jest.fn();
+
+    await middleware(makeReq(undefined), res, next as unknown as NextFunction);
+
+    expect(next).toHaveBeenCalledWith(error);
+    expect(res.status).not.toHaveBeenCalled();
+  });
 });
