@@ -173,9 +173,17 @@ export interface RpcEventSourceOptions {
   // first cursor-less getEvents call throws a descriptive error rather than
   // falling back to ledger 0, which real RPC nodes reject.
   startLedger?: number;
-  // Optional timeout in milliseconds for the RPC getEvents call.
-  // If the call takes longer than this, it will be rejected.
-  // Left undefined, no timeout is applied (relies on SDK's default).
+  /**
+   * Timeout in milliseconds for each RPC `getEvents` call. If the call takes
+   * longer than this, it is rejected with an error and the listener can retry
+   * or fail over.
+   *
+   * Defaults to `30000` (30 seconds) so a node that accepts the connection but
+   * never answers cannot hang the listener indefinitely.
+   *
+   * Pass `0` or `Infinity` to disable the timeout entirely (the request then
+   * relies on the SDK/transport's own timeout, if any).
+   */
   timeoutMs?: number;
   /**
    * 'none' (default): topics are `String()`-ed and `value` is the raw SDK
@@ -202,6 +210,9 @@ export interface RpcEventSourceOptions {
 export type RpcEventType = 'contract' | 'system' | 'diagnostic' | 'all';
 
 const EVENT_TYPES: readonly RpcEventType[] = ['contract', 'system', 'diagnostic', 'all'];
+
+/** Default per-request timeout for RPC `getEvents` calls (30 seconds). */
+const DEFAULT_TIMEOUT_MS = 30_000;
 
 // Real Soroban RPC request/response shapes vary slightly by SDK minor version and
 // require live network access to validate, so this class is intentionally kept out
@@ -251,6 +262,8 @@ export class RpcEventSource implements EventSource {
   private urlIndex = 0;
   private consecutiveFailures = 0;
   private failedOverAt = 0;
+  private stopped = false;
+  private readonly stopController = new AbortController();
 
   constructor(options: RpcEventSourceOptions) {
     this.rpcUrls = options.rpcUrls?.length
@@ -336,6 +349,22 @@ export class RpcEventSource implements EventSource {
     this.startLedger = ledger;
   }
 
+  /**
+   * Interrupts any in-flight `getEvents` request and prevents new ones from
+   * being issued. A pending call rejects promptly with an abort error instead
+   * of waiting for the RPC node (or the timeout) to respond.
+   */
+  stop(): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    this.stopController.abort();
+  }
+
+  /** Whether {@link stop} has been called. */
+  get isStopped(): boolean {
+    return this.stopped;
+  }
+
   private getServer(): rpc.Server {
     const url = this.activeRpcUrl;
     let server = this.servers.get(url);
@@ -362,8 +391,9 @@ export class RpcEventSource implements EventSource {
    *   first call (requires `startLedger` to have been configured).
    * @returns The decoded events, the cursor to resume from, and optionally the
    *   latest ledger known to the RPC node.
-   * @throws If called without a cursor before `startLedger` was configured, or
-   *   if the request exceeds the configured `timeoutMs`.
+   * @throws If called without a cursor before `startLedger` was configured, if
+   *   the request exceeds the configured `timeoutMs` (default 30s), or if
+   *   {@link stop} is called while the request is in flight.
    *
    * @example
    * ```ts
@@ -381,6 +411,9 @@ export class RpcEventSource implements EventSource {
   async getEvents(
     cursor: string | undefined,
   ): Promise<{ events: RawContractEvent[]; nextCursor: string; latestLedger?: number }> {
+    if (this.stopped) {
+      throw new Error('horizon-listener: RpcEventSource has been stopped');
+    }
     // Return to a healthy primary once the cooldown has elapsed.
     if (
       this.urlIndex !== 0 &&
@@ -434,24 +467,40 @@ export class RpcEventSource implements EventSource {
 
     const getEventsPromise = server.getEvents(request);
 
-    let response: GetEventsResponse;
-    if (this.options.timeoutMs) {
-      // The Stellar SDK does not expose an AbortSignal on getEvents. Attach a
-      // rejection handler to the in-flight request so a late failure after the
-      // timeout cannot become an unhandled rejection for the process.
-      void getEventsPromise.catch(() => undefined);
+    // The Stellar SDK does not expose an AbortSignal on getEvents. Attach a
+    // rejection handler to the in-flight request so a late failure after the
+    // timeout or stop cannot become an unhandled rejection for the process.
+    void getEventsPromise.catch(() => undefined);
 
+    const timeoutMs = this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const timeoutEnabled = Number.isFinite(timeoutMs) && timeoutMs > 0;
+
+    let response: GetEventsResponse;
+    if (timeoutEnabled || !this.stopped) {
       let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        timeoutHandle = setTimeout(
-          () => reject(new Error(`RPC getEvents timeout after ${this.options.timeoutMs}ms`)),
-          this.options.timeoutMs,
-        );
+      let onAbort: (() => void) | undefined;
+
+      const guardPromise = new Promise<never>((_, reject) => {
+        if (timeoutEnabled) {
+          timeoutHandle = setTimeout(
+            () => reject(new Error(`RPC getEvents timeout after ${timeoutMs}ms`)),
+            timeoutMs,
+          );
+        }
+        if (this.stopController.signal.aborted) {
+          reject(new Error('horizon-listener: RpcEventSource stopped while awaiting getEvents'));
+          return;
+        }
+        onAbort = () =>
+          reject(new Error('horizon-listener: RpcEventSource stopped while awaiting getEvents'));
+        this.stopController.signal.addEventListener('abort', onAbort, { once: true });
       });
+
       try {
-        response = await Promise.race([getEventsPromise, timeoutPromise]);
+        response = await Promise.race([getEventsPromise, guardPromise]);
       } finally {
         if (timeoutHandle) clearTimeout(timeoutHandle);
+        if (onAbort) this.stopController.signal.removeEventListener('abort', onAbort);
       }
     } else {
       response = await getEventsPromise;

@@ -11,6 +11,16 @@ export interface ListenerConfig {
    * deployments behave exactly as before.
    */
   leaderElection?: LeaderElectionConfig;
+  /**
+   * Controls what happens when `onEvent` fails and `onEventFailure` throws as
+   * well (for example because the dead-letter disk is full). By default
+   * (`false`) the cursor is not advanced past the current page; the listener
+   * retries the page with backoff so the event is neither delivered nor stored
+   * is not silently lost. Set to `true` to log the error and advance the cursor
+   * anyway, accepting that the event may be lost. Such cases are always counted
+   * in the metrics.
+   */
+  continueOnFailureHandlerError?: boolean;
 }
 
 export interface LeaderElectionConfig {
