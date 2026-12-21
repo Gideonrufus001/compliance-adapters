@@ -5,6 +5,20 @@
 
 import { createHash, createHmac, timingSafeEqual } from 'crypto';
 
+export interface TokenClaims {
+  sub: string;
+  exp: number;
+  client_domain?: string;
+  jti?: string;
+}
+
+export interface IntrospectionResult {
+  active: boolean;
+  sub?: string;
+  exp?: number;
+  client_domain?: string;
+}
+
 export interface IssueJwtOptions {
   /** HMAC secret used to sign the token (HS256). */
   secret: string | Buffer;
@@ -26,7 +40,8 @@ const DEFAULT_EXPIRES_IN_SECONDS = 24 * 60 * 60;
 const MIN_JWT_SECRET_BYTES = 32;
 
 export function assertJwtSecret(secret: string | Buffer): void {
-  const byteLength = typeof secret === 'string' ? Buffer.byteLength(secret, 'utf8') : secret.byteLength;
+  const byteLength =
+    typeof secret === 'string' ? Buffer.byteLength(secret, 'utf8') : secret.byteLength;
   if (byteLength < MIN_JWT_SECRET_BYTES) {
     throw new Error(`sep10-auth: jwtSecret must be at least ${MIN_JWT_SECRET_BYTES} bytes`);
   }
