@@ -70,6 +70,7 @@ interface EventSource_2 {
     // (undocumented)
     getEvents(cursor: string | undefined): Promise<{
         events: RawContractEvent[];
+        latestLedger?: number;
         nextCursor: string;
     }>;
 }
@@ -208,6 +209,7 @@ export class RpcEventSource implements EventSource_2 {
     // (undocumented)
     getEvents(cursor: string | undefined): Promise<{
         events: RawContractEvent[];
+        latestLedger?: number;
         nextCursor: string;
     }>;
 }
@@ -217,6 +219,8 @@ export interface RpcEventSourceOptions {
     // (undocumented)
     contractIds: string[];
     // (undocumented)
+    limit?: number;
+    // (undocumented)
     networkPassphrase: string;
     // (undocumented)
     rpcUrl: string;
@@ -224,6 +228,15 @@ export interface RpcEventSourceOptions {
     startLedger?: number;
     // (undocumented)
     timeoutMs?: number;
+}
+
+// @public
+export class StartLedgerInFutureError extends Error {
+    constructor(message: string, startLedger: number, latestLedger: number);
+    // (undocumented)
+    readonly latestLedger: number;
+    // (undocumented)
+    readonly startLedger: number;
 }
 
 export { Span }
