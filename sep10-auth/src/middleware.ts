@@ -19,6 +19,8 @@ declare global {
       stellarTokenId?: string;
       /** Wallet client domain from the verified challenge, when present. */
       stellarClientDomain?: string;
+      /** Memo from the verified challenge, when present (shared accounts). */
+      stellarMemo?: string;
     }
   }
 }
@@ -182,7 +184,7 @@ export type RequestHeaders = Record<string, string | string[] | undefined>;
  * ```
  */
 export type AuthenticateRequestResult =
-  | { ok: true; address: string; jti?: string; clientDomain?: string }
+  | { ok: true; address: string; jti?: string; clientDomain?: string; memo?: string }
   | {
       ok: false;
       error: BearerErrorCode;
@@ -316,9 +318,13 @@ export async function verifyRequestHeaders(
     }
     return fail(
       'invalid_token',
-      'invalid_token',
+      result.error ?? 'invalid_token',
       'sep10-auth: challenge verification failed',
-      { errorCode: result.errorCode, error: result.error },
+      {
+        errorCode: result.errorCode,
+        error: result.error,
+        reason: result.error ?? 'invalid_token',
+      },
     );
   }
 
@@ -327,6 +333,7 @@ export async function verifyRequestHeaders(
     address: result.address,
     ...(result.jti !== undefined ? { jti: result.jti } : {}),
     ...(result.clientDomain ? { clientDomain: result.clientDomain } : {}),
+    ...(result.memo ? { memo: result.memo } : {}),
   };
 }
 
@@ -419,8 +426,9 @@ export async function authenticateRequest(
 /**
  * Creates an Express middleware that authenticates requests carrying a signed
  * SEP-10 challenge as `Authorization: Bearer <base64-xdr>`. On success it sets
- * `req.stellarAddress` (and `req.stellarTokenId` when a `jti` is present) and
- * calls `next()`; on failure it responds with 401 and an RFC 6750
+ * `req.stellarAddress`, plus `req.stellarTokenId`, `req.stellarClientDomain`
+ * and `req.stellarMemo` when the verified challenge carries them, and calls
+ * `next()`; on failure it responds with 401 and an RFC 6750
  * `WWW-Authenticate` header.
  *
  * @param options - The SEP-10 middleware options. Validated eagerly at
@@ -545,6 +553,7 @@ export function createSep10Middleware(options: Sep10MiddlewareOptions): RequestH
     req.stellarAddress = result.address;
     req.stellarTokenId = result.jti;
     req.stellarClientDomain = result.clientDomain;
+    req.stellarMemo = result.memo;
     next();
   };
 }

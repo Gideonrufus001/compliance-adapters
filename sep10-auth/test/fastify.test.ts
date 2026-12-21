@@ -49,6 +49,31 @@ describe('sep10Plugin (Fastify)', () => {
     expect(res.json()).toEqual({ address: client.publicKey() });
   });
 
+  it('decorates request.stellarMemo for a challenge with a memo (#1212)', async () => {
+    const app = Fastify();
+    await app.register(sep10Plugin, pluginOptions as any);
+    app.get('/memo', async (request) => ({ memo: request.stellarMemo }));
+
+    const client = Keypair.random();
+    const challenge = generateChallenge(client.publicKey(), serverKeypair, {
+      homeDomain: HOME_DOMAIN,
+      webAuthDomain: HOME_DOMAIN,
+      networkPassphrase: Networks.TESTNET,
+      memo: '123',
+    });
+    const tx = new Transaction(challenge.transactionXDR, challenge.networkPassphrase);
+    tx.sign(client);
+
+    const res = await app.inject({
+      method: 'GET',
+      url: '/memo',
+      headers: { authorization: `Bearer ${tx.toXDR()}` },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ memo: '123' });
+  });
+
   it('returns 401 with WWW-Authenticate invalid_request when the header is missing', async () => {
     const app = await buildApp();
 
@@ -179,7 +204,11 @@ describe('authenticateRequest (framework-agnostic core)', () => {
   it('reports invalid_request for a missing header', async () => {
     const result = await authenticateRequest({}, pluginOptions);
     expect(result).toEqual(
-      expect.objectContaining({ ok: false, error: 'invalid_request', reason: 'missing bearer token' }),
+      expect.objectContaining({
+        ok: false,
+        error: 'invalid_request',
+        reason: 'missing bearer token',
+      }),
     );
   });
 });

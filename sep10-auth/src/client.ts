@@ -124,7 +124,10 @@ export interface AuthenticateWithSep10Options {
    * Receives the challenge transaction XDR and the active network passphrase,
    * and must return the signed transaction XDR.
    */
-  signClientDomain?: (transactionXdr: string, networkPassphrase: string) => Promise<string> | string;
+  signClientDomain?: (
+    transactionXdr: string,
+    networkPassphrase: string,
+  ) => Promise<string> | string;
   /**
    * The server's public key (G...). Used to validate the server's signature
    * on the challenge transaction before the client signs it. If omitted,
@@ -351,7 +354,13 @@ export async function authenticateWithSep10(
 
   let getRes: Response;
   try {
-    getRes = await fetchFn(challengeUrlString);
+    getRes = await fetchWithTimeout(
+      fetchFn,
+      challengeUrlString,
+      undefined,
+      timeoutMs,
+      options.signal,
+    );
   } catch (error) {
     if (error instanceof Sep10ClientError) throw error;
     throw new Sep10ClientError(

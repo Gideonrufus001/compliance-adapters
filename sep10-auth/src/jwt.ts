@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { createHash, createHmac, timingSafeEqual } from 'crypto';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'crypto';
 
 export interface IssueJwtOptions {
   /** HMAC secret used to sign the token (HS256). */
@@ -22,11 +22,34 @@ export interface IssueJwtOptions {
   now?: number;
 }
 
+/**
+ * Claims carried by a compact JWT handled by {@link issueToken} and
+ * {@link verifyToken}. Extra claims are preserved by {@link introspectToken}.
+ */
+export interface TokenClaims {
+  iss?: string;
+  sub?: string;
+  iat?: number;
+  exp: number;
+  jti?: string;
+  client_domain?: string;
+  [claim: string]: unknown;
+}
+
+/** Result returned by {@link introspectToken} (RFC 7662 style). */
+export interface IntrospectionResult {
+  active: boolean;
+  sub?: string;
+  exp?: number;
+  client_domain?: string;
+}
+
 const DEFAULT_EXPIRES_IN_SECONDS = 24 * 60 * 60;
 const MIN_JWT_SECRET_BYTES = 32;
 
 export function assertJwtSecret(secret: string | Buffer): void {
-  const byteLength = typeof secret === 'string' ? Buffer.byteLength(secret, 'utf8') : secret.byteLength;
+  const byteLength =
+    typeof secret === 'string' ? Buffer.byteLength(secret, 'utf8') : secret.byteLength;
   if (byteLength < MIN_JWT_SECRET_BYTES) {
     throw new Error(`sep10-auth: jwtSecret must be at least ${MIN_JWT_SECRET_BYTES} bytes`);
   }
@@ -72,7 +95,7 @@ export function issueJwt(options: IssueJwtOptions): string {
     iat,
     exp: iat + expiresInSeconds,
     jti: createHash('sha256')
-      .update(options.jtiSource ?? `${options.subject}:${iat}`)
+      .update(options.jtiSource ?? randomUUID())
       .digest('hex'),
   };
   if (options.clientDomain) {

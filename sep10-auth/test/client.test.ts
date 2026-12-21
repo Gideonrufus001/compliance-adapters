@@ -336,7 +336,7 @@ describe('authenticateWithSep10', () => {
       const realFetch = globalThis.fetch;
 
       try {
-        const fetchFn = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const fetchFn = jest.fn(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
           const res = await realFetch(input, init);
           if (init?.method === 'POST') {
             return {
@@ -368,7 +368,7 @@ describe('authenticateWithSep10', () => {
 
     it('throws Sep10ClientError with TIMEOUT when a request times out', async () => {
       const client = Keypair.random();
-      const fetchFn = jest.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+      const fetchFn = jest.fn((_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
         return new Promise((_resolve, reject) => {
           init?.signal?.addEventListener(
             'abort',
@@ -397,7 +397,7 @@ describe('authenticateWithSep10', () => {
       const client = Keypair.random();
       const controller = new AbortController();
       controller.abort();
-      const fetchFn = jest.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+      const fetchFn = jest.fn((_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
         return new Promise((_resolve, reject) => {
           if (init?.signal?.aborted) {
             reject(new DOMException('Aborted', 'AbortError'));
