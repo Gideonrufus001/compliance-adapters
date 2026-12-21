@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { Router, type Request, type Response, type NextFunction } from 'express';
+import { Router, json, urlencoded, type Request, type Response, type NextFunction } from 'express';
 import {
   introspectToken,
   isAuthorizedIntrospectionCaller,
@@ -27,11 +27,11 @@ export interface IntrospectionRouterOptions {
  * Builds an Express router exposing `POST /introspect`, which lets resource
  * servers check whether a SEP-10 token is valid and not revoked. Responds with
  * `{ active, sub, exp, client_domain }` (RFC 7662 style); inactive tokens only
- * ever return `{ active: false }`.
+ * ever return `{ active: false }`. The router mounts its own form-urlencoded
+ * and JSON body parsers, and returns `400` when the `token` parameter is missing.
  *
  * @example
  * ```ts
- * app.use(express.json());
  * app.use(createIntrospectionRouter({
  *   jwtSecret: process.env.JWT_SECRET!,
  *   introspectionSecret: process.env.INTROSPECT_SECRET!,
@@ -48,6 +48,9 @@ export function createIntrospectionRouter(options: IntrospectionRouterOptions): 
   const store = options.revocationStore ?? createMemoryRevocationStore();
   const router = Router();
 
+  // RFC 7662 clients send application/x-www-form-urlencoded; accept JSON too.
+  router.use('/introspect', urlencoded({ extended: false }), json());
+
   const requireIntrospectAuth = (req: Request, res: Response, next: NextFunction): void => {
     const header = req.header('authorization') ?? '';
     const match = /^Bearer\s+(.+)$/i.exec(header);
@@ -63,7 +66,7 @@ export function createIntrospectionRouter(options: IntrospectionRouterOptions): 
     const body = req.body as { token?: unknown } | undefined;
     const token = typeof body?.token === 'string' ? body.token : '';
     if (!token) {
-      res.json({ active: false });
+      res.status(400).json({ error: 'missing required "token" parameter' });
       return;
     }
     try {
