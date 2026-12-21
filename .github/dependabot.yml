@@ -1,6 +1,6 @@
 version: 2
 updates:
-  - package-ecosystem: "npm"
+  - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
@@ -10,10 +10,45 @@ updates:
       - "automerge"
 
   - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 10
+    groups:
+      stellar:
+        patterns:
+          - "@stellar/*"
+      dev-tooling:
+        patterns:
+          - "jest"
+          - "ts-jest"
+          - "@types/jest"
+          - "typescript"
+          - "eslint"
+          - "eslint-*"
+          - "@typescript-eslint/*"
+    labels:
+      - "dependencies"
+      - "automerge"
+
+  - package-ecosystem: "npm"
     directory: "/sep10-auth"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    groups:
+      stellar:
+        patterns:
+          - "@stellar/*"
+      dev-tooling:
+        patterns:
+          - "jest"
+          - "ts-jest"
+          - "@types/jest"
+          - "typescript"
+          - "eslint"
+          - "eslint-*"
+          - "@typescript-eslint/*"
     labels:
       - "dependencies"
       - "automerge"
@@ -23,6 +58,19 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    groups:
+      stellar:
+        patterns:
+          - "@stellar/*"
+      dev-tooling:
+        patterns:
+          - "jest"
+          - "ts-jest"
+          - "@types/jest"
+          - "typescript"
+          - "eslint"
+          - "eslint-*"
+          - "@typescript-eslint/*"
     labels:
       - "dependencies"
       - "automerge"
@@ -32,6 +80,19 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    groups:
+      stellar:
+        patterns:
+          - "@stellar/*"
+      dev-tooling:
+        patterns:
+          - "jest"
+          - "ts-jest"
+          - "@types/jest"
+          - "typescript"
+          - "eslint"
+          - "eslint-*"
+          - "@typescript-eslint/*"
     labels:
       - "dependencies"
       - "automerge"
@@ -41,6 +102,19 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    groups:
+      stellar:
+        patterns:
+          - "@stellar/*"
+      dev-tooling:
+        patterns:
+          - "jest"
+          - "ts-jest"
+          - "@types/jest"
+          - "typescript"
+          - "eslint"
+          - "eslint-*"
+          - "@typescript-eslint/*"
     labels:
       - "dependencies"
       - "automerge"
@@ -50,6 +124,19 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    groups:
+      stellar:
+        patterns:
+          - "@stellar/*"
+      dev-tooling:
+        patterns:
+          - "jest"
+          - "ts-jest"
+          - "@types/jest"
+          - "typescript"
+          - "eslint"
+          - "eslint-*"
+          - "@typescript-eslint/*"
     labels:
       - "dependencies"
       - "automerge"
@@ -59,6 +146,19 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    groups:
+      stellar:
+        patterns:
+          - "@stellar/*"
+      dev-tooling:
+        patterns:
+          - "jest"
+          - "ts-jest"
+          - "@types/jest"
+          - "typescript"
+          - "eslint"
+          - "eslint-*"
+          - "@typescript-eslint/*"
     labels:
       - "dependencies"
       - "automerge"
@@ -68,6 +168,85 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    groups:
+      stellar:
+        patterns:
+          - "@stellar/*"
+      dev-tooling:
+        patterns:
+          - "jest"
+          - "ts-jest"
+          - "@types/jest"
+          - "typescript"
+          - "eslint"
+          - "eslint-*"
+          - "@typescript-eslint/*"
+    labels:
+      - "dependencies"
+      - "automerge"
+
+  - package-ecosystem: "npm"
+    directory: "/backoff"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 10
+    groups:
+      stellar:
+        patterns:
+          - "@stellar/*"
+      dev-tooling:
+        patterns:
+          - "jest"
+          - "ts-jest"
+          - "@types/jest"
+          - "typescript"
+          - "eslint"
+          - "eslint-*"
+          - "@typescript-eslint/*"
+    labels:
+      - "dependencies"
+      - "automerge"
+
+  - package-ecosystem: "npm"
+    directory: "/metrics"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 10
+    groups:
+      stellar:
+        patterns:
+          - "@stellar/*"
+      dev-tooling:
+        patterns:
+          - "jest"
+          - "ts-jest"
+          - "@types/jest"
+          - "typescript"
+          - "eslint"
+          - "eslint-*"
+          - "@typescript-eslint/*"
+    labels:
+      - "dependencies"
+      - "automerge"
+
+  - package-ecosystem: "npm"
+    directory: "/tracing"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 10
+    groups:
+      stellar:
+        patterns:
+          - "@stellar/*"
+      dev-tooling:
+        patterns:
+          - "jest"
+          - "ts-jest"
+          - "@types/jest"
+          - "typescript"
+          - "eslint"
+          - "eslint-*"
+          - "@typescript-eslint/*"
     labels:
       - "dependencies"
       - "automerge"

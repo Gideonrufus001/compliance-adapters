@@ -9,14 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **repo** — `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1), `.devcontainer` config for Codespaces,
+  `npm run clean`, and a root Jest `projects` config so `npm test` runs all suites with combined
+  coverage.
 - **sep10-auth** — rate limiting middleware for challenge/verify endpoints, session revocation
   via `RevocationStore`, and `client_domain` verification support.
 - **sanctions-oracle** — `ProviderRegistry` for falling back across multiple sanctions data
-  sources, `CsvSanctionsProvider` for CSV-backed watchlists, `RateLimitedSanctionsProvider`
+  sources, `CsvSanctionsProvider` for CSV-backed watchlists, `RestSanctionsProvider`
+  for REST-backed watchlist API calls, `RateLimitedSanctionsProvider`
   wrapper, `withRetry` retry-with-backoff helper, and metrics/tracing instrumentation around
   sync runs.
 - **horizon-listener** — HMAC webhook request signing, stream/poll event source modes, and
   metrics/tracing instrumentation around event polling and webhook delivery.
+- **horizon-listener** — `listener_lag_ledgers` gauge reporting how far behind the chain head
+  the listener is, with Prometheus alerting examples in the package README.
 - **backoff** — shared `@compliance-adapters/backoff` package extracting the exponential-backoff
   formula previously duplicated across `horizon-listener` and `sanctions-oracle`.
 - End-to-end test suite (`e2e-tests`) exercising the packages against a live Soroban RPC/Horizon

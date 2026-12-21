@@ -1,4 +1,5 @@
-import { computeBackoffDelayMs } from '../src/index';
+import fc from 'fast-check';
+import { computeBackoffDelayMs, withRetry } from '../src/index';
 
 describe('computeBackoffDelayMs', () => {
   it('grows exponentially with the attempt number when jitter is disabled', () => {
@@ -130,5 +131,305 @@ describe('computeBackoffDelayMs', () => {
       expect(Number.isNaN(delay)).toBe(false);
       expect(Number.isFinite(delay)).toBe(true);
     }
+  });
+
+  it('throws RangeError for invalid attempt values (NaN, negative, Infinity)', () => {
+    expect(() => computeBackoffDelayMs(NaN)).toThrow(RangeError);
+    expect(() => computeBackoffDelayMs(-1)).toThrow(RangeError);
+    expect(() => computeBackoffDelayMs(Infinity)).toThrow(RangeError);
+  });
+
+  describe('getRetryAfterMs hook', () => {
+    it('uses the Retry-After value when it is larger than the computed delay', () => {
+      const err = { status: 429, retryAfterMs: 5000 };
+      const delay = computeBackoffDelayMs(0, {
+        jitter: false,
+        getRetryAfterMs: (e) => (e as typeof err).retryAfterMs,
+        err,
+      });
+      expect(delay).toBe(5000);
+    });
+
+    it('uses the computed delay when it is larger than the Retry-After value', () => {
+      const err = { status: 503, retryAfterMs: 100 };
+      const delay = computeBackoffDelayMs(3, {
+        jitter: false,
+        getRetryAfterMs: (e) => (e as typeof err).retryAfterMs,
+        err,
+      });
+      expect(delay).toBe(4000);
+    });
+
+    it('falls back to the computed delay when the hook returns undefined', () => {
+      const delay = computeBackoffDelayMs(2, {
+        jitter: false,
+        getRetryAfterMs: () => undefined,
+        err: new Error('no retry-after'),
+      });
+      expect(delay).toBe(2000);
+    });
+
+    it('is a no-op when the hook is not provided', () => {
+      const delay = computeBackoffDelayMs(1, { jitter: false });
+      expect(delay).toBe(1000);
+    });
+  });
+
+  describe('decorrelated jitter strategy', () => {
+    it('derives the next delay from the previous delay and base with injected random', () => {
+      // AWS decorrelated jitter: next = min(maxMs, base + random * (prev * 3 - base))
+      // prev = 1000, base = 500, random = 0.5 => 500 + 0.5 * (3000 - 500) = 1750
+      const delay = computeBackoffDelayMs(1, {
+        jitterStrategy: 'decorrelated',
+        baseMs: 500,
+        prevDelayMs: 1000,
+        randomFn: () => 0.5,
+      });
+      expect(delay).toBe(1750);
+    });
+
+    it('uses baseMs as the previous delay when none is provided', () => {
+      // prev = base = 500, random = 0 => 500 + 0 * (1500 - 500) = 500
+      const delay = computeBackoffDelayMs(0, {
+        jitterStrategy: 'decorrelated',
+        baseMs: 500,
+        randomFn: () => 0,
+      });
+      expect(delay).toBe(500);
+    });
+
+    it('caps the decorrelated delay at maxMs', () => {
+      const delay = computeBackoffDelayMs(5, {
+        jitterStrategy: 'decorrelated',
+        baseMs: 500,
+        maxMs: 30000,
+        prevDelayMs: 20000,
+        randomFn: () => 0.9999,
+      });
+      expect(delay).toBe(30000);
+    });
+
+    it('never returns less than baseMs', () => {
+      const delay = computeBackoffDelayMs(3, {
+        jitterStrategy: 'decorrelated',
+        baseMs: 500,
+        prevDelayMs: 500,
+        randomFn: () => 0,
+      });
+      expect(delay).toBe(500);
+    });
+
+    it('is deterministic with a fixed randomFn across repeated calls', () => {
+      const opts = {
+        jitterStrategy: 'decorrelated' as const,
+        baseMs: 500,
+        prevDelayMs: 2000,
+        randomFn: () => 0.25,
+      };
+      // 500 + 0.25 * (6000 - 500) = 1875
+      expect(computeBackoffDelayMs(2, opts)).toBe(1875);
+      expect(computeBackoffDelayMs(2, opts)).toBe(1875);
+    });
+  });
+});
+
+describe('withRetry onRetry hook', () => {
+  it('invokes onRetry with attempt, error, and delayMs on each retry', async () => {
+    const error = new Error('boom');
+    const onRetry = jest.fn();
+    const fn = jest.fn().mockRejectedValue(error);
+
+    await expect(
+      withRetry(fn, {
+        retries: 2,
+        jitter: false,
+        onRetry,
+        sleepFn: () => Promise.resolve(),
+      }),
+    ).rejects.toBe(error);
+
+    expect(onRetry).toHaveBeenCalledTimes(2);
+    expect(onRetry).toHaveBeenNthCalledWith(1, {
+      attempt: 0,
+      error,
+      delayMs: 500,
+    });
+    expect(onRetry).toHaveBeenNthCalledWith(2, {
+      attempt: 1,
+      error,
+      delayMs: 1000,
+    });
+  });
+});
+
+describe('withRetry maxElapsedMs budget', () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('stops retrying when the next delay would exceed the total time budget', async () => {
+    const error = new Error('boom');
+    const fn = jest.fn().mockRejectedValue(error);
+
+    // Delays with jitter disabled: 500, 1000, 2000, 4000...
+    // Budget of 1200ms: after attempt 0 (500ms) elapsed=500, next delay 1000
+    // would push elapsed to 1500 > 1200, so retrying stops after the first retry.
+    const promise = withRetry(fn, {
+      retries: 10,
+      jitter: false,
+      maxElapsedMs: 1200,
+    });
+
+    // Attach a rejection handler before advancing timers to avoid unhandled rejections.
+    const assertion = expect(promise).rejects.toBe(error);
+
+    await jest.advanceTimersByTimeAsync(500);
+
+    await assertion;
+
+    // First call plus one retry (the 500ms delay fit within the budget).
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry at all when the first delay already exceeds the budget', async () => {
+    const error = new Error('boom');
+    const fn = jest.fn().mockRejectedValue(error);
+
+    const promise = withRetry(fn, {
+      retries: 5,
+      jitter: false,
+      maxElapsedMs: 100,
+    });
+
+    const assertion = expect(promise).rejects.toBe(error);
+
+    await jest.advanceTimersByTimeAsync(0);
+
+    await assertion;
+
+    expect(fn).toHaveBeenCalledTimes(1);
+  });
+
+  it('still retries up to maxAttempts when the budget is generous', async () => {
+    const error = new Error('boom');
+    const fn = jest.fn().mockRejectedValue(error);
+
+    const promise = withRetry(fn, {
+      retries: 2,
+      jitter: false,
+      maxElapsedMs: 60000,
+    });
+
+    const assertion = expect(promise).rejects.toBe(error);
+
+    // 500 + 1000 = 1500ms of total delay for two retries.
+    await jest.advanceTimersByTimeAsync(1500);
+
+    await assertion;
+
+    expect(fn).toHaveBeenCalledTimes(3);
+  });
+  describe('option validation', () => {
+    it('throws RangeError for negative or NaN baseMs', () => {
+      expect(() => computeBackoffDelayMs(1, { baseMs: -1 })).toThrow(RangeError);
+      expect(() => computeBackoffDelayMs(1, { baseMs: NaN })).toThrow(RangeError);
+    });
+
+    it('throws RangeError for negative or NaN maxMs', () => {
+      expect(() => computeBackoffDelayMs(1, { maxMs: -1 })).toThrow(RangeError);
+      expect(() => computeBackoffDelayMs(1, { maxMs: NaN })).toThrow(RangeError);
+    });
+
+    it('throws RangeError for negative or NaN jitterMin', () => {
+      expect(() => computeBackoffDelayMs(1, { jitterMin: -0.1 })).toThrow(RangeError);
+      expect(() => computeBackoffDelayMs(1, { jitterMin: NaN })).toThrow(RangeError);
+    });
+
+    it('throws RangeError for negative or NaN jitterMax', () => {
+      expect(() => computeBackoffDelayMs(1, { jitterMax: -0.1 })).toThrow(RangeError);
+      expect(() => computeBackoffDelayMs(1, { jitterMax: NaN })).toThrow(RangeError);
+    });
+
+    it('throws RangeError when jitterMin > jitterMax', () => {
+      expect(() => computeBackoffDelayMs(1, { jitterMin: 0.9, jitterMax: 0.5 })).toThrow(
+        RangeError,
+      );
+    });
+
+    it('accepts valid option combinations', () => {
+      expect(() =>
+        computeBackoffDelayMs(1, { baseMs: 100, maxMs: 5000, jitterMin: 0.5, jitterMax: 1 }),
+      ).not.toThrow();
+    });
+  });
+});
+
+describe('computeBackoffDelayMs property tests', () => {
+  const attemptArb = fc.integer({ min: 0, max: 30 });
+  const baseMsArb = fc.integer({ min: 1, max: 10000 });
+  const maxMsArb = fc.integer({ min: 1, max: 60000 });
+
+  it('always returns a delay within [0, maxMs] with jitter enabled', () => {
+    fc.assert(
+      fc.property(attemptArb, baseMsArb, maxMsArb, (attempt, baseMs, maxMs) => {
+        const delay = computeBackoffDelayMs(attempt, { baseMs, maxMs, jitter: true });
+        expect(delay).toBeGreaterThanOrEqual(0);
+        expect(delay).toBeLessThanOrEqual(maxMs);
+        expect(Number.isFinite(delay)).toBe(true);
+      }),
+      { numRuns: 200 },
+    );
+  });
+
+  it('always returns a delay within [0, maxMs] with jitter disabled', () => {
+    fc.assert(
+      fc.property(attemptArb, baseMsArb, maxMsArb, (attempt, baseMs, maxMs) => {
+        const delay = computeBackoffDelayMs(attempt, { baseMs, maxMs, jitter: false });
+        expect(delay).toBeGreaterThanOrEqual(0);
+        expect(delay).toBeLessThanOrEqual(maxMs);
+        expect(Number.isFinite(delay)).toBe(true);
+      }),
+      { numRuns: 200 },
+    );
+  });
+
+  it('equals min(maxMs, baseMs * 2**attempt) when jitter is disabled', () => {
+    fc.assert(
+      fc.property(attemptArb, baseMsArb, maxMsArb, (attempt, baseMs, maxMs) => {
+        const expected = Math.min(maxMs, baseMs * 2 ** attempt);
+        expect(computeBackoffDelayMs(attempt, { baseMs, maxMs, jitter: false })).toBe(expected);
+        expect(computeBackoffDelayMs(attempt, { baseMs, maxMs, jitterStrategy: 'none' })).toBe(
+          expected,
+        );
+      }),
+      { numRuns: 200 },
+    );
+  });
+
+  it('is monotonically non-decreasing in attempt when jitter is disabled', () => {
+    fc.assert(
+      fc.property(attemptArb, baseMsArb, maxMsArb, (attempt, baseMs, maxMs) => {
+        const lower = computeBackoffDelayMs(attempt, { baseMs, maxMs, jitter: false });
+        const higher = computeBackoffDelayMs(attempt + 1, { baseMs, maxMs, jitter: false });
+        expect(higher).toBeGreaterThanOrEqual(lower);
+      }),
+      { numRuns: 200 },
+    );
+  });
+
+  it('is deterministic for a fixed randomFn', () => {
+    const randomArb = fc.double({ min: 0, max: 0.9999, noNaN: true });
+    fc.assert(
+      fc.property(attemptArb, baseMsArb, maxMsArb, randomArb, (attempt, baseMs, maxMs, r) => {
+        const first = computeBackoffDelayMs(attempt, { baseMs, maxMs, randomFn: () => r });
+        const second = computeBackoffDelayMs(attempt, { baseMs, maxMs, randomFn: () => r });
+        expect(first).toBe(second);
+      }),
+      { numRuns: 200 },
+    );
   });
 });

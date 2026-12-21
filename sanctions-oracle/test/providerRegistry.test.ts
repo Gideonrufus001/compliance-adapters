@@ -1,6 +1,7 @@
 import { SanctionsProvider } from '../src/SanctionsProvider';
 import { ProviderRegistry, ProviderRegistryAllProvidersFailedError } from '../src/ProviderRegistry';
 import { syncSanctionsToDenylist, DenylistWriter } from '../src/sync';
+import { MetricsRegistry } from '../src/metrics';
 
 // A valid Stellar Ed25519 StrKey (syncSanctionsToDenylist rejects malformed
 // input before it reaches the provider — see issue #342).
@@ -48,6 +49,15 @@ describe('ProviderRegistry', () => {
   });
 
   describe('disagreement: any-flag-wins', () => {
+    it('escapes commas and colons in provider source labels', async () => {
+      const registry = new ProviderRegistry({ policy: 'any-flag-wins' });
+      registry.register('csv-provider', fakeProvider(true, 'OFAC, SDN List:2026'));
+
+      const result = await registry.checkAddress(ADDRESS);
+
+      expect(result.source).toBe('csv-provider:OFAC%2C%20SDN%20List%3A2026');
+    });
+
     it('flags the address if a single provider flags it', async () => {
       const registry = new ProviderRegistry({ policy: 'any-flag-wins' });
       registry.register('clean-a', fakeProvider(false, 'list-a'));
@@ -129,6 +139,18 @@ describe('ProviderRegistry', () => {
       expect(detailed.flagged).toBe(true);
       expect(detailed.source).toBe('external-list:sdn-list');
       expect(detailed.errors).toEqual([{ name: 'internal-denylist', error: 'upstream down' }]);
+    });
+
+    it('uses registration order when the remaining providers are unprioritized', async () => {
+      const registry = new ProviderRegistry({ policy: 'priority-override' });
+      registry.register('failed-primary', throwingProvider('upstream down'), { priority: 0 });
+      registry.register('first-unprioritized', fakeProvider(true, 'list-a'));
+      registry.register('second-unprioritized', fakeProvider(false, 'list-b'));
+
+      const detailed = await registry.checkAddressDetailed(ADDRESS);
+
+      expect(detailed.flagged).toBe(true);
+      expect(detailed.source).toBe('first-unprioritized:list-a');
     });
 
     it('providers registered without a priority sort after prioritized ones', async () => {
@@ -330,11 +352,12 @@ describe('ProviderRegistry', () => {
       const registry = new ProviderRegistry({ policy: 'any-flag-wins' });
       registry.register('custom-provider', singleProvider);
 
-      // Both should produce the same result
+      // Same verdict; the registry prefixes the source with the provider name.
       const singleResult = await singleProvider.checkAddress(ADDRESS);
       const registryResult = await registry.checkAddress(ADDRESS);
 
-      expect(singleResult).toEqual(registryResult);
+      expect(registryResult.flagged).toBe(singleResult.flagged);
+      expect(registryResult.source).toBe(`custom-provider:${singleResult.source}`);
     });
 
     it('allows wrapping an existing provider in RateLimitedSanctionsProvider', async () => {
@@ -401,12 +424,13 @@ describe('ProviderRegistry', () => {
       expect(anyFlagResult.flagged).toBe(true); // any-flag-wins: 1 flag → flag
 
       // Later migrate to majority-vote policy
-      const majorityRegistry = new ProviderRegistry({ policy: 'majority-vote' });
+      // A 1-1 split is a tie; ties fail closed unless tieBreak is 'clear'.
+      const majorityRegistry = new ProviderRegistry({ policy: 'majority-vote', tieBreak: 'clear' });
       majorityRegistry.register('a', provider1);
       majorityRegistry.register('b', provider2);
 
       const majorityResult = await majorityRegistry.checkAddress(ADDRESS);
-      expect(majorityResult.flagged).toBe(false); // majority-vote: 1 flag, 1 clear → clear
+      expect(majorityResult.flagged).toBe(false); // majority-vote tie with tieBreak 'clear' → clear
     });
 
     it('supports priority-override policy for gradual trust migration', async () => {
@@ -438,5 +462,28 @@ describe('ProviderRegistry', () => {
       expect(migratedResult.source).toBe('new-provider:new-list');
       expect(migratedResult.flagged).toBe(true);
     });
+  });
+});
+
+describe('ProviderRegistry provider freshness', () => {
+  it('records successful provider checks in the freshness gauge but not failures', async () => {
+    const metrics = new MetricsRegistry();
+    const registry = new ProviderRegistry({ policy: 'any-flag-wins', metrics });
+    registry.register('working', fakeProvider(false, 'list-a'));
+    registry.register('broken', throwingProvider('upstream down'));
+
+    const before = Date.now();
+    await registry.checkAddressDetailed(ADDRESS);
+    const after = Date.now();
+
+    const working = registry.getLastSuccessfulFetchAt('working');
+    expect(working).toBeGreaterThanOrEqual(before);
+    expect(working).toBeLessThanOrEqual(after);
+    expect(registry.getLastSuccessfulFetchAt('broken')).toBeUndefined();
+    expect(metrics.getProviderLastSuccessMs('working')).toBe(working);
+    expect(metrics.expose()).toContain(
+      'sanctions_oracle_provider_last_success_timestamp_seconds{provider="working"}',
+    );
+    expect(metrics.expose()).not.toContain('provider="broken"');
   });
 });

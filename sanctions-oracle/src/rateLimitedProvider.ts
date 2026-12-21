@@ -98,7 +98,8 @@ export interface RateLimitOptions {
    * Has no effect when addresses are processed sequentially (the default in
    * `syncSanctionsToDenylist`).
    *
-   * Omit or set to `Infinity` to disable concurrency limiting.
+   * Omit or set to `Infinity` to disable concurrency limiting. Finite values
+   * must be greater than zero; invalid values are rejected by the constructor.
    *
    * @default Infinity
    */
@@ -125,9 +126,16 @@ function isRateLimitError(err: unknown): boolean {
     }
   }
   // Support providers that attach a `.status` or `.statusCode` field to errors
-  // (e.g. axios, node-fetch HttpError subclasses).
+  // (e.g. axios, node-fetch HttpError subclasses). Axios places the HTTP
+  // status of a rejected request on the nested `error.response.status`
+  // rather than on the error object itself, so check that shape too.
+  const responseStatus = (err as { response?: { status?: unknown; statusCode?: unknown } })
+    .response;
   const statusCode =
-    (err as { status?: unknown }).status ?? (err as { statusCode?: unknown }).statusCode;
+    (err as { status?: unknown }).status ??
+    (err as { statusCode?: unknown }).statusCode ??
+    responseStatus?.status ??
+    responseStatus?.statusCode;
   return statusCode === 429;
 }
 
@@ -148,6 +156,28 @@ function defaultSleep(ms: number): Promise<void> {
  *
  * All other errors (e.g. network failures, 5xx responses) are re-thrown
  * immediately without retrying.
+ *
+ * @example Basic usage with default options
+ * ```ts
+ * import { RateLimitedSanctionsProvider } from 'sanctions-oracle';
+ *
+ * const provider = new RateLimitedSanctionsProvider(new MyRestProvider());
+ * const result = await provider.checkAddress('GABC…');
+ * console.log(result.flagged, result.source);
+ * ```
+ *
+ * @example Custom retry and concurrency settings
+ * ```ts
+ * const provider = new RateLimitedSanctionsProvider(new MyRestProvider(), {
+ *   maxRetries:  5,
+ *   baseDelayMs: 500,
+ *   maxDelayMs:  30_000,
+ *   concurrency: 3,
+ * });
+ *
+ * // Fan out with Promise.all — the semaphore caps in-flight requests at 3.
+ * const results = await Promise.all(addresses.map((a) => provider.checkAddress(a)));
+ * ```
  */
 export class RateLimitedSanctionsProvider implements SanctionsProvider {
   private readonly inner: SanctionsProvider;
@@ -162,12 +192,33 @@ export class RateLimitedSanctionsProvider implements SanctionsProvider {
   /** Queue of resolvers waiting for a semaphore slot. */
   private readonly waiting: Array<() => void> = [];
 
+  /**
+   * Creates a new rate-limited wrapper around `inner`.
+   *
+   * @param inner - The provider to wrap; all calls are delegated to it.
+   * @param options - Retry, back-off and concurrency settings.
+   * @throws If `options.concurrency` is a finite value that is not positive.
+   *
+   * @example
+   * ```ts
+   * const provider = new RateLimitedSanctionsProvider(new MyRestProvider(), {
+   *   maxRetries: 4,
+   *   baseDelayMs: 250,
+   * });
+   * ```
+   */
   constructor(inner: SanctionsProvider, options: RateLimitOptions = {}) {
     this.inner = inner;
     this.maxRetries = options.maxRetries ?? 4;
     this.baseDelayMs = options.baseDelayMs ?? 250;
     this.maxDelayMs = options.maxDelayMs ?? 16_000;
     this.concurrency = options.concurrency ?? Infinity;
+    if (
+      this.concurrency !== Infinity &&
+      (!Number.isFinite(this.concurrency) || this.concurrency <= 0)
+    ) {
+      throw new Error('concurrency must be a positive number or Infinity');
+    }
     this.sleep = options._sleep ?? defaultSleep;
   }
 
@@ -177,6 +228,20 @@ export class RateLimitedSanctionsProvider implements SanctionsProvider {
    *
    * @throws The last error encountered after `maxRetries` attempts, or
    *   immediately on non-rate-limit errors.
+   *
+   * @example
+   * ```ts
+   * const provider = new RateLimitedSanctionsProvider(new MyRestProvider(), {
+   *   maxRetries: 3,
+   * });
+   *
+   * try {
+   *   const { flagged, source } = await provider.checkAddress('GABC…');
+   *   console.log(flagged ? `flagged by ${source}` : 'not flagged');
+   * } catch (err) {
+   *   console.error('check failed after retries:', err);
+   * }
+   * ```
    */
   async checkAddress(address: string): Promise<{ flagged: boolean; source: string }> {
     await this.acquireSemaphore();

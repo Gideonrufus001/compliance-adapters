@@ -1,10 +1,40 @@
-import { Keypair, Networks, Transaction } from '@stellar/stellar-sdk';
+import { Account, Keypair, MuxedAccount, Networks, Transaction } from '@stellar/stellar-sdk';
 import {
+  assertBareDomain,
   generateChallenge,
   InvalidClientAddressError,
   InvalidDomainError,
   InvalidMemoError,
+  InvalidTimeoutError,
+  resolveHomeDomain,
+  ServerKeypairCannotSignError,
+  UnknownHomeDomainError,
 } from '../src/challenge';
+
+describe('assertBareDomain', () => {
+  it.each(['example.com', 'auth.example.com', 'localhost', 'localhost:8000', 'a.b-c.example'])(
+    'accepts valid bare domain %p',
+    (value) => {
+      expect(() => assertBareDomain('homeDomain', value)).not.toThrow();
+    },
+  );
+
+  it.each([
+    '',
+    'https://example.com',
+    'http://example.com',
+    'example.com/',
+    'example.com/path',
+    'exa mple.com',
+    'user@host',
+    'a.com?x=1',
+    'a"b',
+    'localhost:8000/',
+    ':8000',
+  ])('rejects invalid domain %p', (value) => {
+    expect(() => assertBareDomain('homeDomain', value)).toThrow(InvalidDomainError);
+  });
+});
 
 describe('generateChallenge', () => {
   const homeDomain = 'localhost:3000';
@@ -187,6 +217,12 @@ describe('generateChallenge', () => {
     },
   );
 
+  it('rejects a fractional timeoutSec with InvalidTimeoutError', () => {
+    expect(() =>
+      generateChallenge(Keypair.random().publicKey(), Keypair.random(), { timeoutSec: 1.5 }),
+    ).toThrow(InvalidTimeoutError);
+  });
+
   it('rejects a non-bare webAuthDomain', () => {
     expect(() =>
       generateChallenge(Keypair.random().publicKey(), Keypair.random(), {
@@ -211,5 +247,72 @@ describe('generateChallenge', () => {
         memo: '18446744073709551615',
       }),
     ).not.toThrow();
+  });
+
+  it('rejects clientDomain without clientSigningKey', () => {
+    expect(() =>
+      generateChallenge(Keypair.random().publicKey(), Keypair.random(), {
+        clientDomain: 'wallet.example.com',
+      } as any),
+    ).toThrow(/clientDomain and clientSigningKey must both be provided together/);
+  });
+
+  it('rejects clientSigningKey without clientDomain', () => {
+    expect(() =>
+      generateChallenge(Keypair.random().publicKey(), Keypair.random(), {
+        clientSigningKey: Keypair.random().publicKey(),
+      } as any),
+    ).toThrow(/clientDomain and clientSigningKey must both be provided together/);
+  });
+
+  it('rejects a non-bare clientDomain', () => {
+    expect(() =>
+      generateChallenge(Keypair.random().publicKey(), Keypair.random(), {
+        clientDomain: 'https://wallet.example.com',
+        clientSigningKey: Keypair.random().publicKey(),
+      }),
+    ).toThrow(InvalidDomainError);
+  });
+
+  it('rejects an invalid clientSigningKey', () => {
+    expect(() =>
+      generateChallenge(Keypair.random().publicKey(), Keypair.random(), {
+        clientDomain: 'wallet.example.com',
+        clientSigningKey: 'not-a-key',
+      }),
+    ).toThrow(/clientSigningKey must be a valid Stellar Ed25519 public key/);
+  });
+
+  it('accepts a valid clientDomain and clientSigningKey pair', () => {
+    expect(() =>
+      generateChallenge(Keypair.random().publicKey(), Keypair.random(), {
+        clientDomain: 'wallet.example.com',
+        clientSigningKey: Keypair.random().publicKey(),
+      }),
+    ).not.toThrow();
+  });
+});
+
+describe('resolveHomeDomain', () => {
+  const configured = ['example.com', 'other.example.org'];
+
+  it('returns a requested domain that is configured', () => {
+    expect(resolveHomeDomain('other.example.org', configured)).toBe('other.example.org');
+  });
+
+  it('rejects a domain that is not configured', () => {
+    expect(() => resolveHomeDomain('evil.example.net', configured)).toThrow(UnknownHomeDomainError);
+  });
+
+  it('falls back to the first configured domain when the param is missing', () => {
+    expect(resolveHomeDomain(undefined, configured)).toBe('example.com');
+    expect(resolveHomeDomain(null, configured)).toBe('example.com');
+    expect(resolveHomeDomain('', configured)).toBe('example.com');
+  });
+
+  it('accepts a single configured domain given as a string', () => {
+    expect(resolveHomeDomain(undefined, 'example.com')).toBe('example.com');
+    expect(resolveHomeDomain('example.com', 'example.com')).toBe('example.com');
+    expect(() => resolveHomeDomain('other.com', 'example.com')).toThrow(UnknownHomeDomainError);
   });
 });

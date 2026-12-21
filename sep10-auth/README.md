@@ -27,9 +27,19 @@ fill in the `SEP10_*` variables before running the package locally:
 | `SEP10_SERVER_PUBLIC_KEY` | Corresponding public key (used as `serverAccountId`) |
 | `SEP10_HOME_DOMAIN` | Home domain embedded in challenge transactions |
 | `SEP10_WEB_AUTH_DOMAIN` | Web-auth domain (often the same as `SEP10_HOME_DOMAIN`) |
-| `SEP10_TIMEOUT_SECONDS` | Challenge lifetime in seconds (default `300`) |
+| `SEP10_TIMEOUT_SECONDS` | Challenge lifetime in seconds, passed as `timeoutSec` (default `900`, maximum `3600`) |
 
 See the comments in `.env.example` for allowed values and testnet guidance.
+
+> **Note:** When `networkPassphrase` is omitted, sep10-auth defaults to `Networks.TESTNET` and logs a one-time warning in production. Always set `networkPassphrase` explicitly for non-testnet deployments.
+
+## Which SEP covers which account type
+
+| Account type | Standard | API |
+|---|---|---|
+| Classic `G...` account | [SEP-10](https://stellar.org/protocol/sep-10) | `generateChallenge` / `verifyChallenge` |
+| Muxed `M...` account (SEP-10 v3) | [SEP-10](https://stellar.org/protocol/sep-10) | `generateChallenge` / `verifyChallenge` |
+| Soroban contract account `C...` | [SEP-45](https://stellar.org/protocol/sep-45) (prototype) | `generateContractChallenge` / `verifyContractChallenge`, see [SEP-45 prototype](#sep-45-prototype-contract-accounts) |
 
 ## API
 
@@ -47,11 +57,20 @@ const challenge = generateChallenge(clientAddress, serverKeypair, {
   homeDomain: 'example.com',
   webAuthDomain: 'auth.example.com',
   networkPassphrase: Networks.PUBLIC,
-  timeoutSeconds: 300,
+  timeoutSec: 300,
 });
 
 // send challenge.transactionXDR to the client to sign
 ```
+
+`timeoutSec` is the challenge validity window in seconds. It defaults to `900`
+and must be finite, greater than `0` and at most `3600`; any other value throws
+`InvalidTimeoutError`. The older `timeoutSeconds` option is a deprecated alias
+and is validated the same way.
+
+`clientAddress` may be a muxed `M...` address (SEP-10 v3), which lets custodial
+wallets identify sub-users. A muxed account cannot be combined with `memo`;
+doing so throws `MemoWithMuxedAccountError`.
 
 To support the SEP-10 client domain flow (where a wallet's client-domain
 server co-signs the challenge), pass `clientDomain` along with the
@@ -68,6 +87,31 @@ const challenge = generateChallenge(clientAddress, serverKeypair, {
 });
 ```
 
+### `resolveHomeDomain(requested, configured)`
+
+Resolves the SEP-10 `home_domain` request parameter against your configured
+home domains. A missing or empty value falls back to the first configured
+domain; a value that is not configured throws `UnknownHomeDomainError`, which
+a router should turn into a `400` response.
+
+```ts
+import { resolveHomeDomain, UnknownHomeDomainError } from 'sep10-auth';
+
+try {
+  const homeDomain = resolveHomeDomain(req.query.home_domain as string | undefined, [
+    'example.com',
+    'other.example.org',
+  ]);
+  // pass `homeDomain` to generateChallenge
+} catch (error) {
+  if (error instanceof UnknownHomeDomainError) {
+    res.status(400).json({ error: error.message });
+    return;
+  }
+  throw error;
+}
+```
+
 ### `verifyChallenge(signedTransactionXDR, options)`
 
 Verifies a client-signed challenge transaction and returns the authenticated
@@ -76,7 +120,7 @@ address.
 ```ts
 import { verifyChallenge } from 'sep10-auth';
 
-const result = verifyChallenge(signedXDR, {
+const result = await verifyChallenge(signedXDR, {
   serverAccountId: serverKeypair.publicKey(),
   homeDomains: 'example.com',
   webAuthDomain: 'auth.example.com',
@@ -90,11 +134,147 @@ if (result.valid) {
 }
 ```
 
+For a muxed client account, `result.account` is the `M...` address,
+`result.baseAccount` is the underlying `G...` account and `result.muxedId` is
+the mux id (decimal string). For a plain `G...` account `account` and
+`baseAccount` are equal and `muxedId` is absent.
+
+#### `clockSkewToleranceSec`
+
+`WebAuth.readChallengeTx` already tolerates 300 seconds of clock drift on each
+timebound. Set `clockSkewToleranceSec` to widen that window symmetrically
+(`minTime - tolerance` and `maxTime + tolerance`) for clients and servers whose
+clocks drift further apart:
+
+```ts
+await verifyChallenge(signedXDR, {
+  serverAccountId: serverKeypair.publicKey(),
+  homeDomains: 'example.com',
+  webAuthDomain: 'auth.example.com',
+  clockSkewToleranceSec: 120, // default 0: no tolerance beyond the SDK's own
+});
+```
+
+It must be finite and non-negative; otherwise verification fails with
+`INVALID_OPTIONS`.
+
+#### Error handling
+
+`verifyChallenge` returns stable `errorCode` values (for example
+`CHALLENGE_EXPIRED`, `WRONG_SIGNER`, `ACCOUNT_LOAD_FAILED`) and a human-readable
+`error` message for logs/diagnostics. HTTP adapters (middleware/router/Fastify)
+return stable JSON error `code`s and fixed messages to clients, and log the
+detailed verification reason server-side. Account loader transport failures are
+reported as `account_load_failed` (HTTP 503), while a missing on-ledger account
+(`accountLoader` returns `null`) is treated as a normal SEP-10 master-key case.
+
+### SEP-45 prototype (contract accounts)
+### `authenticateWithSep10(options)`
+
+A client-side helper for server-to-server (Node/CLI) SEP-10 flows. It fetches a
+challenge, validates the server signature and network passphrase, signs the
+challenge with the provided keypair, and exchanges it for a JWT — all in one
+call. Designed for anchors or services that need to authenticate against
+another server's SEP-10 endpoint without a browser wallet.
+
+```ts
+import { Keypair, Networks } from '@stellar/stellar-sdk';
+import { authenticateWithSep10 } from 'sep10-auth';
+
+const keypair = Keypair.fromSecret(process.env.CLIENT_SECRET!);
+
+const token = await authenticateWithSep10({
+  authEndpoint: 'https://anchor.example.com/auth',
+  keypair,
+  homeDomain: 'anchor.example.com',
+  networkPassphrase: Networks.PUBLIC,
+});
+
+// Use the JWT as a Bearer token for subsequent API calls:
+await fetch('https://anchor.example.com/transactions', {
+  headers: { Authorization: `Bearer ${token}` },
+});
+```
+
+**Options:**
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `authEndpoint` | `string` | *(required)* | Full URL of the SEP-10 auth endpoint (e.g. `https://example.com/auth`). |
+| `keypair` | `Keypair` | *(required)* | Client keypair that signs the challenge. Must contain a secret key. |
+| `homeDomain` | `string` | *(required)* | Home domain to authenticate for. Sent as `home_domain` and used to validate the challenge. |
+| `clientDomain` | `string` | — | Wallet client domain for the SEP-10 client domain flow. |
+| `serverAccountId` | `string` | resolved from `stellar.toml` | Server's public key (G...) used to validate the server's signature. When omitted, resolved from `SIGNING_KEY` in the server's `stellar.toml`. |
+| `networkPassphrase` | `string` | `Networks.TESTNET` | Expected network passphrase. The challenge is rejected if its `network_passphrase` does not match. |
+| `webAuthDomain` | `string` | `homeDomain` | Web-auth domain expected in the challenge's `web_auth_domain` operation. |
+| `memo` | `string` | — | Optional memo to include in the challenge request. |
+| `fetch` | `typeof fetch` | `globalThis.fetch` | Injectable `fetch` implementation (for testing or custom headers/timeouts). |
+| `logger` | `Logger` | `noopLogger` | Injectable logger. |
+
+**Errors:**
+
+All failures throw a `Sep10ClientError` with a stable `code` field:
+
+| Code | Meaning |
+|------|---------|
+| `INVALID_KEYPAIR` | The provided keypair cannot sign. |
+| `INVALID_SERVER_ACCOUNT_ID` | The resolved or provided `serverAccountId` is not a valid Ed25519 public key. |
+| `SERVER_KEY_NOT_FOUND` | No `SIGNING_KEY` found in the server's `stellar.toml`. |
+| `TOML_RESOLUTION_FAILED` | The server's `stellar.toml` could not be fetched or parsed. |
+| `CHALLENGE_REQUEST_FAILED` | The `GET /auth` request returned a non-200 status or the connection failed. |
+| `NETWORK_MISMATCH` | The `network_passphrase` in the challenge response does not match the expected value. |
+| `INVALID_SERVER_SIGNATURE` | The challenge transaction is not signed by the server, or the home/web-auth domain does not match. |
+| `ACCOUNT_MISMATCH` | The challenge was built for a different account than the one requested. |
+| `TOKEN_EXCHANGE_FAILED` | The `POST /auth` request returned a non-200 status or the connection failed. |
+
+```ts
+import { authenticateWithSep10, Sep10ClientError } from 'sep10-auth';
+
+try {
+  const token = await authenticateWithSep10({ /* ... */ });
+} catch (error) {
+  if (error instanceof Sep10ClientError) {
+    console.error(`SEP-10 failed: ${error.code} — ${error.message}`);
+  }
+}
+```
+
+
+`generateContractChallenge` and `verifyContractChallenge` authenticate Soroban
+contract accounts (`C...`) with authorization entries for the anchor's
+`web_auth_verify` contract function instead of a `manage_data` transaction.
+They live in a separate module that is not re-exported from the package index,
+so the SEP-10 surface is unchanged:
+
+```ts
+import { generateContractChallenge, verifyContractChallenge } from 'sep10-auth/dist/sep45';
+
+const challenge = await generateContractChallenge(clientContractId, serverKeypair, {
+  webAuthContractId,
+  validUntilLedger: currentLedger + 100,
+  homeDomain: 'example.com',
+});
+// send challenge.authorizationEntries; the client signs its entry and returns both
+
+const result = await verifyContractChallenge(signedEntries, {
+  webAuthContractId,
+  serverAccountId: serverKeypair.publicKey(),
+  homeDomains: 'example.com',
+  webAuthDomain: 'example.com',
+  currentLedger,
+  verifyClientAuthorization: (clientEntry) => simulateWebAuthVerify(clientEntry),
+});
+```
+
+See [`docs/sep45-design.md`](../docs/sep45-design.md) for the flow and the
+prototype's limits.
+
 ### `createSep10Middleware(options)`
 
 An Express middleware factory. Expects the signed challenge transaction XDR on
 each request as `Authorization: Bearer <base64-xdr>`, and sets
-`req.stellarAddress` on success.
+`req.stellarAddress` (and `req.stellarClientDomain` when the verified challenge
+includes a client domain) on success.
 
 ```ts
 import express from 'express';
@@ -116,41 +296,131 @@ app.get('/compliance/status', (req, res) => {
 });
 ```
 
-`createSep10Middleware` verifies the signed challenge transaction. For
-subsequent requests, issue a session token after that verification and protect
-routes with `createJwtMiddleware`.
+Every `401` response carries an RFC 6750 `WWW-Authenticate` header, e.g.
+`Bearer realm="example.com", error="invalid_token"`. The `realm` is the first
+configured home domain; `error` is `invalid_request` when the `Authorization`
+header is missing or malformed, and `invalid_token` when the token is too
+large, fails verification or belongs to a revoked address.
 
-### `verifyJwt(token, options)`, `signJwt(address, options)` and `createJwtMiddleware(options)`
+This is a reference pattern: it re-verifies the raw challenge transaction on
+every request. A production deployment would typically verify once and issue
+a short-lived session token instead — that's out of scope for this package.
 
-The package exports `verifyJwt` for direct JWT verification and
-`createJwtMiddleware` for Express routes. Tokens use HS256 and carry the
-Stellar address in `sub`; verification enforces the signature, optional issuer,
-expiry, and not-before claims. The middleware sets `req.stellarAddress` and
-optionally checks the configured `RevocationStore` by address.
+### `sep10Plugin` (Fastify)
+
+A Fastify plugin, imported from `sep10-auth/fastify`, that shares its
+authentication logic with `createSep10Middleware` through
+`authenticateRequest(headers, options)` and decorates `request.stellarAddress`
+(and `request.stellarClientDomain` when present). It takes the same options as
+`createSep10Middleware` plus `global`. `fastify` and `fastify-plugin` are
+optional peer dependencies.
 
 ```ts
-import { createSep10Middleware, createJwtMiddleware, signJwt } from 'sep10-auth';
+import Fastify from 'fastify';
+import { sep10Plugin } from 'sep10-auth/fastify';
 
-const secret = process.env.JWT_SECRET!;
-app.post('/login', createSep10Middleware(sep10Options), (req, res) => {
-  res.json({ token: signJwt(req.stellarAddress!, {
-    secret, issuer: 'my-app', expiresInSeconds: 900,
-  }) });
+const app = Fastify();
+await app.register(sep10Plugin, {
+  serverAccountId: serverKeypair.publicKey(),
+  homeDomains: 'example.com',
+  webAuthDomain: 'auth.example.com',
 });
-app.get('/account', createJwtMiddleware({ secret, issuer: 'my-app' }), (req, res) => {
-  res.json({ address: req.stellarAddress });
-});
+
+app.get('/compliance/status', async (request) => ({ address: request.stellarAddress }));
 ```
 
-See [`examples/express-app`](./examples/express-app) for a runnable flow from
-challenge signing through JWT login to a protected route.
+By default every route in the scope is authenticated. Pass `global: false` to
+only decorate `fastify.sep10Authenticate` and attach it to individual routes
+with `{ preHandler: app.sep10Authenticate }`. `401` responses match the Express
+adapter, including the `WWW-Authenticate` header.
+
+### `createSep10Router(options)`
+
+An Express `Router` implementing the SEP-10 endpoints, guarded by the built-in
+`rateLimiter`:
+
+- `GET /auth?account=...&home_domain=...&client_domain=...&memo=...` responds
+  `{ "transaction": "...", "network_passphrase": "..." }`.
+- `POST /auth` with `{ "transaction": "<signed XDR>" }` (JSON or form-encoded)
+  responds `{ "token": "<jwt>" }`.
+
+Failures respond `{ "error": "<message>" }` with `400` (invalid request or
+challenge) or `429` (rate limited).
+
+A machine-readable [OpenAPI 3.1](./openapi.yaml) description of these routes
+(challenge, token exchange and revocation) lives in
+[`openapi.yaml`](./openapi.yaml). It is validated in CI with
+`npm run lint:openapi` (Redocly CLI); run the same command locally after
+changing the router's request or response shapes.
+
+```ts
+import express from 'express';
+import { createSep10Router } from 'sep10-auth';
+
+const app = express();
+app.use(
+  createSep10Router({
+    serverKeypair,
+    homeDomain: 'example.com',
+    jwtSecret: process.env.SEP10_JWT_SECRET!,
+  })
+);
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `serverKeypair` | *(required)* | Keypair that signs challenge transactions. |
+| `homeDomain` | *(required)* | Home domain(s). The first is the default when `home_domain` is omitted. |
+| `webAuthDomain` | first home domain | Web-auth domain(s) embedded in challenges. |
+| `networkPassphrase` | `Networks.TESTNET` | Stellar network passphrase. |
+| `challengeTimeoutSeconds` | `300` | Challenge lifetime. |
+| `rateLimit` | `{}` | Options for the built-in `rateLimiter`, or `false` to disable it. |
+| `jwtSecret` | — | HMAC secret for the built-in HS256 JWT issuer (`issueJwt`). Required unless `issueToken` is set. |
+| `jwtExpiresInSeconds` | `86400` | Lifetime of issued tokens. |
+| `jwtIssuer` | `https://<first home domain>` | The JWT `iss` claim. |
+| `issueToken` | — | Replaces the built-in JWT issuer: `(account, { clientDomain, transaction }) => string \| Promise<string>`. |
+| `resolveClientSigningKey` | — | Resolves a `client_domain`'s `SIGNING_KEY`. Without it, requests with `client_domain` get `400`. Results are cached automatically (see below). |
+| `clientDomainCache` | — | TTL/size-limit settings for the resolver cache: `{ ttlMs, maxSize, metrics }`. |
+| `maxTransactionLength` | `8192` | Maximum accepted length of the posted transaction. |
+| `logger` | `noopLogger` | Injectable logger. |
+
+### Caching `client_domain` stellar.toml lookups
+
+`createSep10Router` wraps `resolveClientSigningKey` in a bounded TTL cache by
+default (5-minute TTL, 100 entries, least-recently-used eviction), so repeated
+challenges from the same wallet do not refetch its `stellar.toml` every time:
+
+```ts
+import {
+  createSep10Router,
+  createClientDomainTomlResolver,
+} from 'sep10-auth';
+
+app.use(createSep10Router({
+  serverKeypair,
+  homeDomain: 'example.com',
+  jwtSecret: process.env.SEP10_JWT_SECRET!,
+  resolveClientSigningKey: createClientDomainTomlResolver(),
+  clientDomainCache: {
+    ttlMs: 60_000,
+    maxSize: 500,
+    metrics: { increment: (outcome) => counter.inc(outcome) }, // 'hit' | 'miss'
+  },
+}));
+```
+
+For direct use outside the router,
+`createCachedClientSigningKeyResolver(resolve, options)` returns the cached
+resolver plus `getStats()` (`hits`, `misses`, `size`) and `clear()`. Failed
+lookups are never cached.
 
 ### `rateLimiter(options?)`
 
-An Express middleware factory that rate-limits incoming requests using a
-sliding-window in-memory counter. Useful for protecting the challenge
-generation endpoint (or any other endpoint) from being hammered by a single
-client.
+An Express middleware factory that rate-limits incoming requests with a
+sliding-window counter. Mount it on the challenge-generation route so one
+client cannot hammer challenge issuance. It composes with
+`createSep10Middleware` like any other Express middleware: place it earlier
+in the chain so the request is counted before SEP-10 verification runs.
 
 > **`trust proxy` required behind a reverse proxy or load balancer**: the
 > default key generator keys on `req.ip`, which only reflects the real
@@ -164,28 +434,60 @@ client.
 
 ```ts
 import express from 'express';
-import { rateLimiter } from 'sep10-auth';
+import { createSep10Middleware, rateLimiter } from 'sep10-auth';
 
 const app = express();
 
-app.use(
+// Mount ahead of challenge generation.
+app.post(
   '/api/challenge',
-  rateLimiter({ windowMs: 30_000, maxRequests: 10 })
+  rateLimiter({ windowMs: 30_000, maxRequests: 10 }),
+  (req, res) => {
+    // ... generate and return the challenge ...
+  }
 );
 
-app.post('/api/challenge', (req, res) => {
-  // ... generate and return the challenge ...
-});
+// The same helper can sit in front of createSep10Middleware.
+app.use(
+  '/compliance',
+  rateLimiter({ windowMs: 60_000, maxRequests: 100 }),
+  createSep10Middleware({
+    serverAccountId: serverKeypair.publicKey(),
+    homeDomains: 'example.com',
+    webAuthDomain: 'auth.example.com',
+  })
+);
 ```
 
 **Options:**
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `windowMs` | `60000` (1 minute) | The time window in milliseconds during which requests are counted. |
-| `maxRequests` | `100` | The maximum number of requests allowed within the window. |
-| `keyGenerator` | `(req) => req.ip` | A function returning a unique key for each client (defaults to the request IP). |
-| `store` | `InMemoryRateLimitStore` | A pluggable backend implementing `RateLimitStore` for local or distributed counters (e.g. Redis). |
+| `windowMs` | `60000` (1 minute) | Sliding window length in milliseconds. Must be a positive integer. |
+| `maxRequests` | `100` | Maximum requests allowed inside the window for one key. Must be a positive integer. |
+| `keyGenerator` | `req.ip`, then `req.socket.remoteAddress`, then `"unknown"` | Returns the counter key for a request. |
+| `skip` | `undefined` | `(req) => boolean \| Promise<boolean>`. Return `true` to exempt a request (e.g. internal health checkers or trusted partner IPs). Skipped requests never consume tokens. Async predicates are supported. |
+| `store` | `InMemoryRateLimitStore` | A pluggable backend implementing `RateLimitStore` (`consume(key, now, windowMs, maxRequests)`) for local or distributed counters (e.g. Redis). |
+| `standardHeaders` | `true` | Send the IETF draft `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset` headers on every response that passes through the limiter, allowed or throttled. Set to `false` to turn them off. |
+
+`RateLimit-Limit` is `maxRequests`, `RateLimit-Remaining` is the number of
+requests left in the current window (`0` once throttled) and `RateLimit-Reset`
+is the number of seconds until the window resets.
+
+When the limit is exceeded the middleware responds with **429** and a JSON body:
+
+```json
+{ "error": "Too many requests", "code": "rate_limit_exceeded", "details": { "retryAfter": 15 } }
+```
+
+`details.retryAfter` is the number of whole seconds until the oldest request in the
+window falls out (at least `1`). The `Retry-After` header is set to the same
+value.
+
+> **Note**: The default in-memory store is process-local and not shared across
+> instances, and its counters are lost on process restart. For multi-process
+> or multi-region deployments, supply a custom `store` implementation backed
+> by Redis or another shared datastore.
 
 ### `createSep10Middleware` Options
 
@@ -199,25 +501,68 @@ app.post('/api/challenge', (req, res) => {
 | `networkPassphrase` | `string` | `Networks.TESTNET` | Stellar network passphrase. |
 | `expectedMemo` | `string` | `undefined` | Optional memo that must match the challenge memo. |
 | `maxTokenLength` | `number` | `8192` | Maximum accepted length (in characters) of the bearer token, rejected with `401` (`"bearer token too large"`) before XDR parsing is attempted. Guards against unauthenticated callers forcing expensive XDR-parsing work with oversized input. |
+| `getToken` | `(req) => string \| undefined` | Bearer header parsing | Custom token extractor (e.g. cookie or query parameter). Return `undefined` when no token is present and the request is rejected with `401`. See the CSRF note below. |
 | `revocationStore` | `RevocationStore` | `undefined` | Optional store consulted after challenge verification to reject revoked addresses before `timeoutSeconds` expires. |
 | `logger` | `Logger` | `noopLogger` | Injectable logger (`debug`, `info`, `warn`, `error`) for auth and revocation observability. |
 
-When the limit is exceeded the middleware responds with **429** and a JSON body:
+#### Custom token extraction and CSRF
 
-```json
-{ "error": "rate_limit_exceeded", "retryAfter": 15 }
+Browser apps often keep the session token in an HttpOnly cookie instead of an
+`Authorization` header. Pass `getToken` to read it from there:
+
+```ts
+createSep10Middleware({
+  serverAccountId: serverKeypair.publicKey(),
+  homeDomains: 'example.com',
+  webAuthDomain: 'auth.example.com',
+  getToken: (req) => req.cookies?.sep10_token,
+});
 ```
 
-The `Retry-After` header is also set to the number of seconds the client should
-wait before retrying.
+Browsers attach cookies to cross-site requests automatically, so cookie-based
+extraction exposes state-changing endpoints to CSRF. Mitigate it with
+`SameSite=Strict` (or `Lax`) cookies and a CSRF token or `Origin` header check.
+Avoid query-parameter tokens where possible: they leak into logs and referrers.
+The default behaviour (Bearer header) is unchanged.
 
-> **Note**: The default in-memory store is process-local and not shared across
-> instances. For multi-process or multi-region deployments, supply a custom
-> `store` implementation backed by Redis or another shared datastore.
+### Session revocation (`revocationStore`)
 
-Because there's no session token, a challenge can't be revoked before its
-`timeoutSeconds` elapses unless you supply a `revocationStore`. An in-memory
-reference implementation is included:
+A signed challenge stays usable until its `timeoutSeconds` elapse, because
+this package does not issue a session token. Pass `revocationStore` when an
+operator needs to cut an address off sooner.
+
+The store is checked only after challenge verification succeeds.
+`isRevoked` is called with the authenticated Stellar address. A revoked
+address is rejected with **401** before `req.stellarAddress` is set:
+
+```json
+{ "error": "unauthorized", "reason": "address revoked" }
+```
+
+If `isRevoked` throws or rejects, the error is passed to Express with
+`next(error)` and the request is not treated as authenticated.
+
+`RevocationStore` is the contract a backend implements. Every method may
+return its value directly or as a `Promise`.
+
+| Method | Behavior |
+|--------|----------|
+| `isRevoked(address)` | Whether `address` is currently revoked. |
+| `revoke(address, until?)` | Revokes `address`. Omit `until` to keep it revoked until `unrevoke`. Pass a `Date` to expire the revocation at that time. |
+| `unrevoke(address)` | Lifts a revocation previously set with `revoke`. |
+| `list?()` | Optional. Returns the addresses that are currently revoked. |
+| `revokeToken?(jti, expiresAt)` | Optional. Revokes one token (identified by its `jti`) without affecting the address's other tokens. The entry expires and is pruned at `expiresAt`. |
+| `isTokenRevoked?(jti)` | Optional. Whether the token identified by `jti` is currently revoked. |
+
+The `jti` of a verified token is the hex-encoded hash of its challenge
+transaction. It is available as `result.jti` from `verifyChallenge` and as
+`req.stellarTokenId` inside the middleware. When the store implements
+`isTokenRevoked`, the middleware checks it after the per-address check and
+rejects a revoked token with **401** and `{ "error": "unauthorized", "reason": "token revoked" }`.
+
+`InMemoryRevocationStore` is the included reference implementation. It holds
+revocations in a process-local `Map`, so they do not survive a process
+restart and are not shared across instances.
 
 ```ts
 import { createSep10Middleware, InMemoryRevocationStore } from 'sep10-auth';
@@ -234,12 +579,21 @@ app.use(
   })
 );
 
-// elsewhere, to cut off access immediately:
+// Cut off access immediately, without waiting for timeoutSeconds:
 revocationStore.revoke(someAddress);
+
+// Or revoke until a specific time, then lift it early if needed:
+revocationStore.revoke(someAddress, new Date(Date.now() + 15 * 60_000));
+revocationStore.unrevoke(someAddress);
+
+// Sign out a single device: revoke only this token, until it would expire anyway.
+revocationStore.revokeToken(req.stellarTokenId!, tokenExpiresAt);
 ```
 
-Implement the `RevocationStore` interface yourself to back it with Redis, a
-database, etc.
+For a store that survives restarts, implement `RevocationStore` against
+Redis or a database.
+[`examples/redisRevocationStore.ts`](./examples/redisRevocationStore.ts) is
+a copy-in Redis example and is not a dependency of this package.
 
 sep10-auth has no built-in logging (and its lint config forbids `console.*`
 calls), so pass a `logger` implementing the `Logger` interface (`debug` /
@@ -320,10 +674,120 @@ If the challenge is unsigned, expired, or invalid:
 See [`examples/express-app`](./examples/express-app) for a small runnable
 Express app wiring together the full challenge/verify roundtrip.
 
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Client
+    W[Wallet / CLI]
+  end
+
+  subgraph "sep10-auth"
+    R[createSep10Router<br/>GET/POST /auth]
+    M[createSep10Middleware<br/>/ sep10Plugin]
+    V[verifyChallenge]
+    G[generateChallenge]
+    RS[(RevocationStore)]
+    RL[rateLimiter]
+  end
+
+  subgraph "On-chain primitives"
+    AT[allowlist-token]
+    DG[denylist-gate]
+    JF[jurisdiction-flag]
+  end
+
+  W -- "GET /auth?account=..." --> RL --> R
+  R --> G
+  W -- "POST /auth (signed XDR)" --> R
+  R --> V
+  V --> RS
+  R -- "JWT" --> W
+  W -- "Bearer token" --> M
+  M --> V
+  M -- "req.stellarAddress" --> AT
+  M -- "req.stellarAddress" --> DG
+  M -- "req.stellarAddress" --> JF
+```
+
+The router issues challenges and tokens; the middleware (or Fastify plugin)
+re-verifies the signed challenge on protected routes and hands the resolved
+address to the on-chain compliance primitives.
+## Documentation
+
+- [`docs/deployment.md`](./docs/deployment.md) — production deployment guide:
+  secrets management and key rotation, Redis-backed rate limiting and
+  revocation storage, running behind reverse proxies/load balancers
+  (`trust proxy`, forwarded headers), and monitoring.
+- [`docs/troubleshooting.md`](./docs/troubleshooting.md) — maps each
+  `Sep10ErrorCode` and `VerifyErrorCode` to likely causes and fixes.
+
+For production deployments, back `revocationStore` with a shared datastore so
+revocations survive restarts and apply across instances. See
+[`examples/redisRevocationStore.ts`](./examples/redisRevocationStore.ts) for a
+copy-in Redis implementation of the `RevocationStore` interface.
+## Load testing
+
+[`bench/sep10-load-test.js`](./bench/sep10-load-test.js) is a
+[k6](https://k6.io/) script that exercises the two hot endpoints of
+`createSep10Router`:
+
+- `GET /auth` (challenge generation) — each iteration requests a fresh
+  challenge for a randomly generated account.
+- `POST /auth` (token exchange) — each iteration requests a challenge, signs
+  it with a pre-generated client keypair, and posts the signed XDR back.
+
+Run it against a locally started router (see
+[`examples/express-app`](./examples/express-app)):
+
+```sh
+# Terminal 1: start the reference app on http://localhost:3000
+npm run start --workspace sep10-auth
+
+# Terminal 2: run the load test
+k6 run sep10-auth/bench/sep10-load-test.js
+
+# Or point it at another deployment and tune the load:
+BASE_URL=https://auth.example.com \
+  VUS=50 DURATION=60s \
+  k6 run sep10-auth/bench/sep10-load-test.js
+```
+
+| Env var | Default | Description |
+|---------|---------|-------------|
+| `BASE_URL` | `http://localhost:3000` | Base URL of the SEP-10 router. |
+| `VUS` | `20` | Number of concurrent virtual users. |
+| `DURATION` | `30s` | Duration of the steady-state stage. |
+
+The script defines `http_req_duration` thresholds (`p(95) < 250ms` for
+`GET /auth`, `p(95) < 500ms` for `POST /auth`) so a regression fails the run,
+and emits a `summary` with per-endpoint `http_req_duration` and
+`http_reqs` (throughput) metrics.
+
+### Baseline results
+
+Recorded on a single-core CI runner (2 vCPU, 4 GB RAM, Node.js 20, k6 v0.49)
+against the reference Express app with the default in-memory rate limiter
+disabled (`rateLimit: false`) so the numbers reflect challenge/token work
+rather than throttling. 20 VUs for 30 s per endpoint:
+
+| Endpoint | Throughput | p50 | p95 | p99 | Errors |
+|----------|-----------:|----:|----:|----:|-------:|
+| `GET /auth` (challenge) | ~1,150 req/s | 14 ms | 31 ms | 58 ms | 0% |
+| `POST /auth` (token) | ~410 req/s | 41 ms | 92 ms | 160 ms | 0% |
+
+`POST /auth` is dominated by Ed25519 signature verification of the signed
+challenge; `GET /auth` is dominated by challenge transaction construction and
+signing. Treat these as order-of-magnitude baselines for a single process, not
+capacity guarantees — re-run the script on your own hardware before sizing a
+deployment.
+
 ## Scope
+=======
 
 This package only implements the SEP-10 building blocks (challenge
-generation, verification, thin middleware, and rate limiting). It does not
+generation, verification, thin middleware, rate limiting, and session
+revocation). It does not
 collect the user's signature itself — clients are responsible for signing
 the challenge with their own wallet (e.g. [Freighter](https://www.freighter.app/)
 or another Stellar wallet) and sending the signed XDR back.

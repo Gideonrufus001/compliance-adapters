@@ -13,62 +13,64 @@
  * sync logic itself.
  *
  * @example
- * Here's a realistic example of a REST-backed provider that queries an
- * external sanctions API. This pattern can be used as a starting point for
- * integrating your own watchlist data source:
+ * Use the built-in {@link RestSanctionsProvider} to query a watchlist
+ * REST API.  See {@link RestSanctionsProvider} for the full source and
+ * constructor options (apiBaseUrl, apiKey, timeoutMs, fetchImpl).
  *
  * ```ts
- * import { SanctionsProvider } from 'sanctions-oracle';
+ * import { RestSanctionsProvider, syncSanctionsToDenylist } from 'sanctions-oracle';
  *
- * interface SanctionsApiResponse {
- *   is_flagged: boolean;
- *   risk_level?: string;
- *   lists: string[];
- * }
+ * const provider = new RestSanctionsProvider({
+ *   apiBaseUrl: 'https://api.watchlist-provider.com',
+ *   apiKey: process.env.WATCHLIST_API_KEY!,
+ * });
  *
- * export class RestSanctionsProvider implements SanctionsProvider {
- *   constructor(
- *     private apiBaseUrl: string,
- *     private apiKey: string,
- *   ) {}
+ * await syncSanctionsToDenylist({ provider, addresses, writer });
+ * ```
+ */
+/**
+ * Result of a single provider check. `score` is optional: providers that
+ * return a risk/confidence score (rather than a plain boolean) can report it
+ * so {@link SyncOptions.minScoreToBlock} can route low-confidence matches to
+ * manual review instead of an automatic on-chain block.
+ */
+export interface CheckResult {
+  flagged: boolean;
+  source: string;
+  /** Optional provider risk/confidence score (higher = more confident match). */
+  score?: number;
+}
+
+/**
+ * Implement this interface to plug an external sanctions/watchlist data
+ * source into the denylist-gate sync flow (see `sync.ts`).
  *
- *   async checkAddress(address: string): Promise<{ flagged: boolean; source: string }> {
- *     try {
- *       const response = await fetch(
- *         `${this.apiBaseUrl}/check?address=${encodeURIComponent(address)}`,
- *         {
- *           headers: { Authorization: `Bearer ${this.apiKey}` },
- *           timeout: 5000,
- *         },
- *       );
+ * @example
+ * ```ts
+ * import type { SanctionsProvider, CheckResult } from 'sanctions-oracle';
  *
- *       if (!response.ok) {
- *         throw new Error(`API error: ${response.status}`);
- *       }
+ * const provider: SanctionsProvider = {
+ *   async checkAddress(address: string): Promise<CheckResult> {
+ *     const flagged = await isOnWatchlist(address);
+ *     return { flagged, source: 'my-watchlist', score: flagged ? 1 : 0 };
+ *   },
+ * };
  *
- *       const data = await response.json() as SanctionsApiResponse;
- *
- *       return {
- *         flagged: data.is_flagged,
- *         source: data.lists.join(',') || 'external-watchlist-api',
- *       };
- *     } catch (error) {
- *       console.error(`Failed to check address ${address}:`, error);
- *       // In production, you may want to fail closed (return flagged: true)
- *       // or implement retry logic here.
- *       throw error;
- *     }
- *   }
- * }
- *
- * // Usage:
- * // const provider = new RestSanctionsProvider(
- * //   'https://api.watchlist-provider.com',
- * //   process.env.WATCHLIST_API_KEY!,
- * // );
- * // await syncSanctionsToDenylist({ provider, ... });
+ * const result = await provider.checkAddress('GABC...');
+ * console.log(result.flagged, result.source);
  * ```
  */
 export interface SanctionsProvider {
-  checkAddress(address: string): Promise<{ flagged: boolean; source: string }>;
+  /**
+   * Check a single Stellar address against the provider's watchlist.
+   *
+   * @example
+   * ```ts
+   * const result = await provider.checkAddress('GABC...');
+   * if (result.flagged) {
+   *   console.log(`flagged by ${result.source} (score: ${result.score ?? 'n/a'})`);
+   * }
+   * ```
+   */
+  checkAddress(address: string): Promise<CheckResult>;
 }

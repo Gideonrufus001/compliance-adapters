@@ -16,9 +16,12 @@ function writeTempJson(data: unknown): string {
 }
 
 describe('MOCK_FLAGGED_ADDRESSES', () => {
-  it('are not valid Ed25519 StrKeys, so they can never collide with a real account', () => {
+  // The mock list deliberately uses well-formed keys: syncSanctionsToDenylist
+  // drops malformed addresses before checking, so invalid keys could never be
+  // exercised end-to-end.
+  it('are valid Ed25519 StrKeys so they pass sync address validation', () => {
     for (const address of Object.keys(MOCK_FLAGGED_ADDRESSES)) {
-      expect(StrKey.isValidEd25519PublicKey(address)).toBe(false);
+      expect(StrKey.isValidEd25519PublicKey(address)).toBe(true);
     }
   });
 });
@@ -61,9 +64,18 @@ describe('MockSanctionsProvider.fromFile', () => {
     const filePath = path.join(dir, 'addresses.json');
     fs.writeFileSync(filePath, 'not valid json');
 
-    await expect(
-      MockSanctionsProvider.fromFile({ flaggedAddresses: filePath }),
-    ).rejects.toThrow(`Failed to load flagged addresses from file ${filePath}`);
+    await expect(MockSanctionsProvider.fromFile({ flaggedAddresses: filePath })).rejects.toThrow(
+      `Failed to load flagged addresses from file ${filePath}`,
+    );
+  });
+
+  it('rejects an explicitly empty file path instead of loading the default watchlist', async () => {
+    expect(() => new MockSanctionsProvider({ flaggedAddresses: '' })).toThrow(
+      'Failed to load flagged addresses from file',
+    );
+    await expect(MockSanctionsProvider.fromFile({ flaggedAddresses: '' })).rejects.toThrow(
+      'Failed to load flagged addresses from file',
+    );
   });
 
   it('accepts a directly-passed object without touching the filesystem', async () => {

@@ -1,0 +1,221 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/stellar-compliance-kit/sanctions-oracle/sync-report.schema.json",
+  "title": "sanctions-oracle sync report",
+  "description": "Shape of the SyncResult returned by syncSanctionsToDenylist and printed by `--json`. Kept in sync with the TypeScript type in src/sync.ts.",
+  "type": "object",
+  "required": [
+    "checked",
+    "flagged",
+    "written",
+    "failed",
+    "failedWithReasons",
+    "invalid",
+    "skipped",
+    "dryRun"
+  ],
+  "properties": {
+    "checked": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "flagged": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "written": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "failed": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "invalid": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "skipped": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "failedWithReasons": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/failedAddress"
+      }
+    },
+    "dryRun": {
+      "type": "boolean"
+    },
+    "removed": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "plannedRemovals": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["address", "source"],
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "failedRemovals": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/failedAddress"
+      }
+    },
+    "removalReviewQueue": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["address", "source", "reason", "minRemovalAgeDays"],
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "reason": {
+            "enum": ["too-new", "unknown-age", "invalid-age"]
+          },
+          "minRemovalAgeDays": {
+            "type": "number",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "needsReview": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["address", "source", "score"],
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "score": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    "feeEstimate": {
+      "type": "object",
+      "required": ["pendingWrites"],
+      "properties": {
+        "pendingWrites": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "perTxFeeStroops": {
+          "type": "string"
+        },
+        "perWriteFeesStroops": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "totalFeeStroops": {
+          "type": "string"
+        },
+        "totalFeeXlm": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        }
+      }
+    },
+    "deadlineExceeded": {
+      "type": "boolean"
+    },
+    "approvalRequired": {
+      "type": "boolean"
+    },
+    "approvalRequiredCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "approvalThreshold": {
+      "type": "number",
+      "minimum": 0
+    },
+    "plan": {
+      "type": "object",
+      "required": ["adds", "removes"],
+      "properties": {
+        "adds": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["address", "source"],
+            "properties": {
+              "address": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "removes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["address", "source"],
+            "properties": {
+              "address": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "failedAddress": {
+      "type": "object",
+      "required": ["address", "error"],
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

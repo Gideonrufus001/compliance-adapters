@@ -35,6 +35,7 @@
  */
 
 import { randomBytes } from 'crypto';
+import { AsyncLocalStorage } from 'async_hooks';
 import type {
   SpanStatus,
   SpanAttributes,
@@ -42,6 +43,75 @@ import type {
   TracingContext,
 } from '@compliance-adapters/tracing-types';
 export type { SpanStatus, SpanAttributes, SpanData, TracingContext };
+
+// ── Active span context ───────────────────────────────────────────────────────
+
+/**
+ * Active span storage is shared with `@compliance-adapters/logger` through a
+ * global symbol so loggers can automatically attach trace/span IDs without
+ * importing the tracing package at runtime.
+ */
+const ACTIVE_SPAN_KEY = Symbol.for('@compliance-adapters/activeSpanContext');
+
+interface ActiveSpanStore {
+  getStore(): TracingContext | undefined;
+  enterWith(context: TracingContext | undefined): void;
+  run<T>(context: TracingContext | undefined, callback: () => T): T;
+}
+
+interface ActiveSpanState {
+  store: ActiveSpanStore;
+  current?: TracingContext;
+}
+
+function activeSpanState(): ActiveSpanState {
+  const globalRef = globalThis as unknown as Record<symbol, ActiveSpanState | undefined>;
+  if (!globalRef[ACTIVE_SPAN_KEY]) {
+    globalRef[ACTIVE_SPAN_KEY] = {
+      store: new AsyncLocalStorage<TracingContext>() as ActiveSpanStore,
+      current: undefined,
+    };
+  }
+  return globalRef[ACTIVE_SPAN_KEY]!;
+}
+
+/** Return the span context active in the current async execution, if any. */
+export function getActiveSpanContext(): TracingContext | undefined {
+  const state = activeSpanState();
+  const scoped = state.store.getStore();
+  return scoped !== undefined ? scoped : state.current;
+}
+
+/** Make `context` the active span context for the current async execution. */
+export function setActiveSpanContext(context: TracingContext | undefined): void {
+  activeSpanState().current = context;
+}
+
+/** Clear the active span context for the current async execution. */
+export function clearActiveSpanContext(): void {
+  setActiveSpanContext(undefined);
+}
+
+/** Run `callback` with `context` as the active span context. */
+export function withActiveSpanContext<T>(context: TracingContext, callback: () => T): T {
+  return activeSpanState().store.run(context, callback);
+}
+
+/** Activate a live span (or a bare context) for the current async execution. */
+export function setActiveSpan(span: Span | TracingContext | undefined): void {
+  setActiveSpanContext(
+    span && 'traceId' in span && 'spanId' in span
+      ? { traceId: span.traceId, spanId: span.spanId }
+      : span,
+  );
+}
+
+/** Run `callback` with a live span (or bare context) active. */
+export function withActiveSpan<T>(span: Span | TracingContext, callback: () => T): T {
+  const context: TracingContext =
+    'traceId' in span && 'spanId' in span ? { traceId: span.traceId, spanId: span.spanId } : span;
+  return withActiveSpanContext(context, callback);
+}
 
 // ── Span data model ───────────────────────────────────────────────────────────
 
@@ -64,13 +134,22 @@ export interface Tracer {
   /**
    * Extract a `TracingContext` from W3C `traceparent` header format.
    * Returns `undefined` if the header is absent or malformed.
+   * An optional W3C `tracestate` header is carried through on the context.
    */
-  extractContext(traceparent: string | undefined): TracingContext | undefined;
+  extractContext(
+    traceparent: string | undefined,
+    tracestate?: string | undefined,
+  ): TracingContext | undefined;
   /**
    * Inject a context into a `traceparent` header string.
    * Useful for propagating context to outbound HTTP calls.
    */
   injectContext(context: TracingContext): string;
+  /**
+   * Return the `tracestate` header value to propagate for `context`, or
+   * `undefined` when there is no vendor state to forward.
+   */
+  injectTraceState(context: TracingContext): string | undefined;
   /**
    * Flush any pending exporter calls and shut down.
    * Returns a promise that resolves once all in-flight exports settle.
@@ -101,6 +180,14 @@ export interface TracingOptions {
    */
   sampler?: (spanName: string) => boolean;
   /**
+   * Probabilistic sampling ratio in [0, 1]. Root spans are sampled with
+   * `Math.random() < sampleRate`; children inherit the parent decision
+   * (parent-based sampling) via `TracingContext.sampled`. Unsampled spans
+   * become cheap no-ops. Defaults to 1 (sample everything). When both
+   * `sampler` and `sampleRate` are set, both must allow the span.
+   */
+  sampleRate?: number;
+  /**
    * When `true` (default), event/payload data is NOT attached to spans.
    * Set to `false` only in environments where payload logging is acceptable.
    */
@@ -121,6 +208,22 @@ export interface TracingOptions {
  * a strong source of randomness and its collision/predictability weaknesses
  * risk merging unrelated traces in high-throughput producers.
  */
+/**
+ * Trim a W3C `tracestate` value, dropping empty list members. Returns
+ * `undefined` for absent/blank input. Values longer than 512 chars (the W3C
+ * propagation limit) are discarded rather than truncated mid-entry.
+ */
+export function normalizeTraceState(tracestate: string | undefined): string | undefined {
+  if (!tracestate) return undefined;
+  const value = tracestate
+    .split(',')
+    .map((m) => m.trim())
+    .filter((m) => m.length > 0)
+    .join(',');
+  if (!value || value.length > 512) return undefined;
+  return value;
+}
+
 function randomHex(bytes: number): string {
   return randomBytes(bytes).toString('hex');
 }
@@ -195,22 +298,46 @@ class NoopSpan implements Span {
  * A fully functional tracer that records spans and exports them via the
  * provided `exporter` callback. When no exporter is provided, spans are
  * still recorded in-memory but export is skipped.
+ *
+ * @example
+ * ```ts
+ * import { DefaultTracer } from '@compliance-adapters/tracing';
+ *
+ * const tracer = new DefaultTracer({
+ *   serviceName: 'horizon-listener',
+ *   exporter: (span) => console.log(span.name, span.durationMs),
+ * });
+ *
+ * const span = tracer.startSpan('rpc_poll');
+ * span.setAttribute('ledger', 12345);
+ * span.end('ok');
+ *
+ * await tracer.shutdown();
+ * ```
  */
 export class DefaultTracer implements Tracer {
   private readonly options: Required<
-    Omit<TracingOptions, 'exporter' | 'onExportError' | 'serviceName'>
+    Omit<TracingOptions, 'exporter' | 'onExportError' | 'serviceName' | 'sampleRate'>
   > & {
     exporter: SpanExporter | undefined;
     onExportError: ((error: unknown) => void) | undefined;
     serviceName: string | undefined;
+    sampleRate: number | undefined;
   };
   private readonly pending: Promise<void>[] = [];
   private shuttingDown = false;
 
   constructor(options: TracingOptions = {}) {
+    if (
+      options.sampleRate !== undefined &&
+      (options.sampleRate < 0 || options.sampleRate > 1 || Number.isNaN(options.sampleRate))
+    ) {
+      throw new Error(`tracing: sampleRate must be in [0, 1], got ${options.sampleRate}`);
+    }
     this.options = {
       exporter: options.exporter,
       sampler: options.sampler ?? (() => true),
+      sampleRate: options.sampleRate,
       redactPayload: options.redactPayload !== false, // default true
       onExportError: options.onExportError,
       serviceName: options.serviceName,
@@ -218,26 +345,44 @@ export class DefaultTracer implements Tracer {
   }
 
   startSpan(name: string, parentContext?: TracingContext): Span {
-    if (this.shuttingDown || !this.options.sampler(name)) {
-      return new NoopSpan();
+    if (this.shuttingDown) return new NoopSpan();
+    // Parent-based sampling: inherit an explicit parent decision first.
+    if (parentContext?.sampled !== undefined) {
+      if (!parentContext.sampled) return new NoopSpan();
+    } else {
+      if (!this.options.sampler(name)) return new NoopSpan();
+      const rate = this.options.sampleRate;
+      if (rate !== undefined && !(rate >= 1) && (rate <= 0 || Math.random() >= rate)) {
+        return new NoopSpan();
+      }
     }
 
     const traceId = parentContext?.traceId ?? randomHex(16);
     const spanId = randomHex(8);
     const parentSpanId = parentContext?.spanId;
 
-    return new LiveSpan(
+    const span = new LiveSpan(
       name,
       traceId,
       spanId,
       parentSpanId,
       Date.now(),
       this.options.serviceName,
-      (data) => this.handleSpanEnd(data),
+      (data) => {
+        // Ending the active span stops log correlation for this execution.
+        const current = getActiveSpanContext();
+        if (current?.spanId === data.spanId) clearActiveSpanContext();
+        this.handleSpanEnd(data);
+      },
     );
+    setActiveSpan(span);
+    return span;
   }
 
-  extractContext(traceparent: string | undefined): TracingContext | undefined {
+  extractContext(
+    traceparent: string | undefined,
+    tracestate?: string | undefined,
+  ): TracingContext | undefined {
     if (!traceparent) return undefined;
     // W3C traceparent format: version-traceId-parentId-traceFlags
     // e.g. "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
@@ -245,11 +390,19 @@ export class DefaultTracer implements Tracer {
     if (parts.length < 4 || parts[1].length !== 32 || parts[2].length !== 16) {
       return undefined;
     }
-    return { traceId: parts[1], spanId: parts[2] };
+    const traceState = normalizeTraceState(tracestate);
+    return traceState
+      ? { traceId: parts[1], spanId: parts[2], traceState }
+      : { traceId: parts[1], spanId: parts[2] };
+    return { traceId: parts[1], spanId: parts[2], sampled: parts[3] === '01' };
   }
 
   injectContext(context: TracingContext): string {
-    return `00-${context.traceId}-${context.spanId}-01`;
+    return `00-${context.traceId}-${context.spanId}-${context.sampled === false ? '00' : '01'}`;
+  }
+
+  injectTraceState(context: TracingContext): string | undefined {
+    return normalizeTraceState(context.traceState);
   }
 
   async shutdown(): Promise<void> {
@@ -281,21 +434,256 @@ export class DefaultTracer implements Tracer {
 /**
  * A no-op tracer that creates no spans and never calls any exporter.
  * Used as the default when tracing is not configured — zero overhead.
+ *
+ * @example
+ * ```ts
+ * import { NoopTracer } from '@compliance-adapters/tracing';
+ *
+ * const tracer = new NoopTracer();
+ * const span = tracer.startSpan('address_check');
+ * span.setAttribute('address', 'GABC…'); // discarded
+ * span.end('ok');
+ * ```
  */
 export class NoopTracer implements Tracer {
   startSpan(_name: string, _parentContext?: TracingContext): Span {
     return new NoopSpan();
   }
 
-  extractContext(_traceparent: string | undefined): TracingContext | undefined {
+  extractContext(
+    _traceparent: string | undefined,
+    _tracestate?: string | undefined,
+  ): TracingContext | undefined {
     return undefined;
   }
 
   injectContext(context: TracingContext): string {
-    return `00-${context.traceId}-${context.spanId}-01`;
+    return `00-${context.traceId}-${context.spanId}-${context.sampled === false ? '00' : '01'}`;
+  }
+
+  injectTraceState(context: TracingContext): string | undefined {
+    return normalizeTraceState(context.traceState);
   }
 
   async shutdown(): Promise<void> {}
 }
 
+/**
+ * Extract a {@link TracingContext} from an incoming HTTP header map (plain
+ * object or `Headers`) by reading the W3C `traceparent` header.
+ *
+ * @example
+ * ```ts
+ * import { extractTraceContext } from '@compliance-adapters/tracing';
+ *
+ * const ctx = extractTraceContext({
+ *   traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01',
+ * });
+ * // ctx?.traceId === '4bf92f3577b34da6a3ce929d0e0e4736'
+ * ```
+ */
+export function extractTraceContext(
+  headers: Record<string, string | string[] | undefined> | Headers,
+  tracer?: Tracer,
+): TracingContext | undefined {
+  let raw: string | undefined;
+  if (typeof (headers as Headers).get === 'function') {
+    raw = (headers as Headers).get('traceparent') ?? undefined;
+  } else {
+    const rec = headers as Record<string, string | string[] | undefined>;
+    for (const key of Object.keys(rec ?? {})) {
+      if (key.toLowerCase() === 'traceparent') {
+        const v = rec[key];
+        raw = Array.isArray(v) ? v[0] : v;
+        break;
+      }
+    }
+  }
+  if (!raw) return undefined;
+  return (tracer ?? new DefaultTracer()).extractContext(raw);
+}
+
 export type AnyTracer = DefaultTracer | NoopTracer;
+
+// ── OpenTelemetry bridge ──────────────────────────────────────────────────────
+
+/**
+ * Minimal structural view of an OpenTelemetry span. Declared locally so
+ * `@opentelemetry/api` stays an optional peer dependency — this module never
+ * imports it at runtime.
+ */
+export interface OtelSpanLike {
+  setAttribute(key: string, value: string | number | boolean): unknown;
+  setStatus(status: { code: number; message?: string }): unknown;
+  recordException?(error: Error): unknown;
+  end(): void;
+  spanContext?(): { traceId: string; spanId: string };
+}
+
+/**
+ * Minimal structural view of an OpenTelemetry tracer (e.g. the result of
+ * `trace.getTracer(name)` from `@opentelemetry/api`).
+ */
+export interface OtelTracerLike {
+  startSpan(name: string, options?: unknown, context?: unknown): OtelSpanLike;
+}
+
+/** OTel `SpanStatusCode`: UNSET=0, OK=1, ERROR=2. */
+const OTEL_STATUS = { UNSET: 0, OK: 1, ERROR: 2 } as const;
+
+class OtelSpanAdapter implements Span {
+  readonly traceId: string;
+  readonly spanId: string;
+
+  constructor(
+    private readonly otelSpan: OtelSpanLike,
+    traceId: string,
+    spanId: string,
+  ) {
+    this.traceId = traceId;
+    this.spanId = spanId;
+  }
+
+  setAttribute(key: string, value: string | number | boolean): void {
+    this.otelSpan.setAttribute(key, value);
+  }
+
+  end(status: SpanStatus = 'ok', error?: Error): void {
+    if (status === 'ok') {
+      this.otelSpan.setStatus({ code: OTEL_STATUS.OK });
+    } else if (status === 'error') {
+      this.otelSpan.setStatus({ code: OTEL_STATUS.ERROR, message: error?.message });
+      if (error && typeof this.otelSpan.recordException === 'function') {
+        this.otelSpan.recordException(error);
+      }
+    } else {
+      this.otelSpan.setStatus({ code: OTEL_STATUS.ERROR, message: 'cancelled' });
+    }
+    this.otelSpan.end();
+  }
+}
+
+class OtelTracerAdapter implements Tracer {
+  constructor(private readonly otelTracer: OtelTracerLike) {}
+
+  startSpan(name: string, _parentContext?: TracingContext): Span {
+    const otelSpan = this.otelTracer.startSpan(name);
+    const ctx = typeof otelSpan.spanContext === 'function' ? otelSpan.spanContext() : undefined;
+    const span = new OtelSpanAdapter(
+      otelSpan,
+      ctx?.traceId ?? randomHex(16),
+      ctx?.spanId ?? randomHex(8),
+    );
+    setActiveSpan(span);
+    return span;
+  }
+
+  extractContext(traceparent: string | undefined): TracingContext | undefined {
+    if (!traceparent) return undefined;
+    const parts = traceparent.split('-');
+    if (parts.length < 4 || parts[1].length !== 32 || parts[2].length !== 16) {
+      return undefined;
+    }
+    return { traceId: parts[1], spanId: parts[2] };
+  }
+
+  injectContext(context: TracingContext): string {
+    return `00-${context.traceId}-${context.spanId}-${context.sampled === false ? '00' : '01'}`;
+  }
+
+  injectTraceState(context: TracingContext): string | undefined {
+    return normalizeTraceState(context.traceState);
+  }
+
+  async shutdown(): Promise<void> {}
+}
+
+/**
+ * Bridge the internal {@link Tracer} interface on top of an OpenTelemetry
+ * tracer, enabling export to Jaeger, Tempo, Datadog, or any OTel backend.
+ *
+ * `@opentelemetry/api` is an optional peer dependency — pass any object
+ * satisfying the {@link OtelTracerLike} shape (e.g. `trace.getTracer(name)`).
+ *
+ * Status mapping: `ok` → `SpanStatusCode.OK`, `error` → `ERROR` (with the
+ * error message), `cancelled` → `ERROR` with message `'cancelled'`.
+ *
+ * @example
+ * ```ts
+ * import { trace } from '@opentelemetry/api';
+ * import { createOtelTracer } from '@compliance-adapters/tracing';
+ *
+ * const tracer = createOtelTracer(trace.getTracer('compliance-adapters'));
+ * const span = tracer.startSpan('address_check');
+ * span.setAttribute('phase', 'address_check');
+ * span.end('ok');
+ * ```
+ */
+export function createOtelTracer(otelTracer: OtelTracerLike): Tracer {
+  return new OtelTracerAdapter(otelTracer);
+}
+
+// ── Console exporter ──────────────────────────────────────────────────────────
+
+/** Signature of a logger function accepted by {@link ConsoleSpanExporter}. */
+export type ConsoleLogger = (message: string) => void;
+
+export interface ConsoleSpanExporterOptions {
+  /**
+   * Logger used to emit each formatted span line. Defaults to `console.log`.
+   * Inject a custom function to capture output in tests.
+   */
+  logger?: ConsoleLogger;
+}
+
+/**
+ * A {@link SpanExporter} that prints each completed span to the console.
+ * Intended for local debugging when no OTLP collector is available.
+ *
+ * Output format (single line per span):
+ * ```
+ * [span] name=<name> durationMs=<n> status=<status> traceId=<id> spanId=<id> attributes={key=value, ...}
+ * ```
+ * Attributes are sorted by key so output is deterministic.
+ *
+ * @example
+ * ```ts
+ * import { DefaultTracer, ConsoleSpanExporter } from '@compliance-adapters/tracing';
+ *
+ * const tracer = new DefaultTracer({ exporter: new ConsoleSpanExporter() });
+ * ```
+ */
+export class ConsoleSpanExporter {
+  private readonly logger: ConsoleLogger;
+
+  constructor(options: ConsoleSpanExporterOptions = {}) {
+    this.logger = options.logger ?? ((message: string) => console.log(message));
+  }
+
+  /** Format a completed span as a single deterministic line. */
+  format(span: SpanData): string {
+    const attrs = Object.keys(span.attributes ?? {})
+      .sort()
+      .map((key) => `${key}=${String(span.attributes[key])}`)
+      .join(', ');
+    const parts = [
+      `name=${span.name}`,
+      `durationMs=${span.durationMs}`,
+      `status=${span.status}`,
+      `traceId=${span.traceId}`,
+      `spanId=${span.spanId}`,
+    ];
+    if (span.parentSpanId) parts.push(`parentSpanId=${span.parentSpanId}`);
+    if (span.errorMessage) parts.push(`error=${span.errorMessage}`);
+    parts.push(`attributes={${attrs}}`);
+    return `[span] ${parts.join(' ')}`;
+  }
+
+  /** SpanExporter implementation — prints the span via the configured logger. */
+  export(span: SpanData): void {
+    this.logger(this.format(span));
+  }
+
+  /** Allow passing the instance directly as a `SpanExporter` callback. */
+  readonly exporter: SpanExporter = (span: SpanData) => this.export(span);
+}

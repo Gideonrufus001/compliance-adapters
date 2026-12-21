@@ -16,14 +16,68 @@ by invoking its `add_to_denylist(address)` contract function.
 > section for the repo-wide version of this warning.
 > ---
 
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Off-chain["sanctions-oracle (off-chain)"]
+    direction TB
+    subgraph Providers["SanctionsProvider implementations"]
+      Mock["MockSanctionsProvider<br/>(dev/test only)"]
+      CSV["CsvSanctionsProvider"]
+      REST["RestSanctionsProvider"]
+      Reg["ProviderRegistry<br/>(multi-provider policies)"]
+      RL["RateLimitedSanctionsProvider"]
+      CB["CircuitBreakerSanctionsProvider"]
+    end
+    Sync["syncSanctionsToDenylist<br/>(retry, cache, concurrency,<br/>checkpoint, reconcile)"]
+    Writer["DenylistWriter<br/>(createRpcDenylistWriter)"]
+    Audit["AuditLogger<br/>(JSONL)"]
+    Metrics["MetricsRegistry / DefaultTracer"]
+  end
+
+  subgraph Shared["@compliance-adapters/shared"]
+    Norm["normalizeStellarAddress()"]
+  end
+
+  subgraph Auth["auth package"]
+    Signer["Signer<br/>(KeypairSigner / KMS / HSM)"]
+  end
+
+  subgraph Chain["On-chain (Soroban)"]
+    Gate["denylist-gate contract<br/>add_to_denylist(address)<br/>remove_from_denylist(address)"]
+  end
+
+  Providers -->|checkAddress| Sync
+  Sync -->|flagged addresses| Writer
+  Sync --> Norm
+  Sync --> Metrics
+  Writer --> Signer
+  Writer -->|invoke| Gate
+  Writer --> Audit
+  Reg -.->|wraps| Providers
+  RL -.->|wraps| Providers
+  CB -.->|wraps| Providers
+```
+
+The oracle is the off-chain half of the compliance stack: it screens
+addresses with one or more `SanctionsProvider` implementations, then
+`syncSanctionsToDenylist` drives a `DenylistWriter` (signed via the
+`auth` package's `Signer` abstraction) to call `add_to_denylist` /
+`remove_from_denylist` on the on-chain `denylist-gate` contract from
+[compliance-primitives](https://github.com/stellar-compliance-kit/compliance-primitives).
+
 ## What it does
 
 - Defines a generic `SanctionsProvider` interface so any external
   sanctions/watchlist data source can be plugged into the sync flow.
-- Ships two reference implementations for local development and tests only:
-  `MockSanctionsProvider`, backed by a small static in-file list, and
-  `CsvSanctionsProvider`, which loads flagged addresses from a CSV file
-  (see [Loading a watchlist from CSV](#loading-a-watchlist-from-csv-csvsanctionsprovider)).
+- Ships three reference implementations: `MockSanctionsProvider`,
+  backed by a small static in-file list (development/testing only);
+  `CsvSanctionsProvider`, which loads flagged addresses from a CSV
+  file (see [Loading a watchlist from CSV](#loading-a-watchlist-from-csv-csvsanctionsprovider));
+  and `RestSanctionsProvider`, a REST-backed provider that calls a
+  configurable HTTP endpoint per address (see
+  [Using RestSanctionsProvider](#using-restsanctionsprovider)).
 - Provides `syncSanctionsToDenylist`, a function that checks a list of
   candidate addresses against a `SanctionsProvider` and, for any flagged
   addresses, calls `add_to_denylist(address)` on a Soroban `denylist-gate`
@@ -32,8 +86,11 @@ by invoking its `add_to_denylist(address)` contract function.
   `DenylistWriter` interface, so the sync logic can be unit tested with a
   fake writer, with no live network required.
 
-This package does **not** implement real sanctions data fetching — that is
-tracked as a separate future issue.
+This package ships a reference `RestSanctionsProvider` that calls a
+configurable HTTP endpoint per address. For production use,
+replace it with a provider backed by your real sanctions data
+source (or wrap `RestSanctionsProvider` with
+`RateLimitedSanctionsProvider` for automatic back-off on 429s).
 
 Provider calls made during a sync (`provider.checkAddress`) are wrapped in
 a retry-with-backoff helper (`withRetry`, see `src/retry.ts`): on failure
@@ -47,18 +104,80 @@ specific failure types programmatically without parsing log output.
 
 ### Input validation
 
-Every input address is checked with `StrKey.isValidEd25519PublicKey()`
-**before** it reaches the provider. Entries that are not well-formed Stellar
-`G...` public keys (a typo, a truncated paste, a non-Stellar identifier) are
-never checked or written — they are reported in `SyncResult.invalid`, kept
-distinct from `SyncResult.failed` (which means "the provider couldn't
-determine an answer").
+Every input address is checked with `isValidScreeningAddress()` (exported by
+`@compliance-adapters/shared`) **before** it reaches the provider. Valid
+Ed25519 account addresses (`G...`) and Soroban contract addresses (`C...`) are
+both accepted, since sanctioned entities may control contracts. Entries that
+are not well-formed screening addresses (a typo, a truncated paste, a
+non-Stellar identifier) are never checked or written — they are reported in
+`SyncResult.invalid`, kept distinct from `SyncResult.failed` (which means "the
+provider couldn't determine an answer").
+
+### Address normalization
+
+Addresses from CSV files, JSON input or REST providers may carry stray
+whitespace or lowercase letters. Every ingestion boundary (CLI input, sync
+input and `currentDenylist`, `CsvSanctionsProvider`, `MockSanctionsProvider`,
+`RestSanctionsProvider`) normalizes addresses with `normalizeStellarAddress()`
+(trim, then uppercase, exported by `@compliance-adapters/shared`) before the
+provider lookup, the cache key and the denylist write. Padded or mixed-case
+spellings of one account are checked, cached and written once, under the
+canonical address. Input that is still not a valid `G...` or `C...` address
+after normalization is reported verbatim in `SyncResult.invalid`.
+
+### Delisting with `reconcile`
+
+By default sync only adds addresses. Pass `reconcile: true` together with
+`currentDenylist` (the on-chain denylist or your last snapshot) to also remove
+addresses that providers have cleared:
+
+```ts
+const result = await syncSanctionsToDenylist({
+  provider,
+  addresses,
+  writer, // must implement removeFromDenylist; createRpcDenylistWriter does
+  currentDenylist,
+  reconcile: true,
+  // dryRun: true  // preview only
+});
+// result.removed          addresses removed from the denylist
+// result.plannedRemovals  { address, source } for every cleared address (shown in dry-run)
+// result.failedRemovals   removals whose transaction failed
+```
+
+- Removals only happen when `reconcile` is enabled.
+- Every denylist address is re-checked with the provider; only addresses the
+  provider reports as **not flagged** are removed. A failed check is never
+  treated as a clearing.
+- Each removal is audit-logged with the provider source that cleared it:
+  `createRpcDenylistWriter().removeFromDenylistWithSource` calls the configured
+  `auditLogger` with `action: 'remove'`, and sync logs
+  `address removed from denylist` with the same source.
+- With `dryRun: true`, the planned removals are returned in
+  `plannedRemovals` and logged; nothing is removed.
+
+From the CLI, use `--reconcile --denylist-snapshot <path>` (a JSON array of the
+addresses currently on the denylist); combine with `--dry-run` to preview.
+
+### Score thresholds (`minScoreToBlock`)
+
+Providers may return an optional `score` in their `CheckResult`
+(`ProviderRegistry` carries it through as the highest score among the
+providers agreeing with the verdict). Set `minScoreToBlock` and flagged results
+with `score < minScoreToBlock` are reported in `SyncResult.needsReview`
+(`{ address, source, score }`) for manual review and are **never written**.
+Results with no score, or `score >= minScoreToBlock`, are written as usual.
+
+```ts
+const result = await syncSanctionsToDenylist({ provider, addresses, writer, minScoreToBlock: 0.9 });
+console.log(result.needsReview);
+```
 
 ### Resuming an interrupted sync
 
-Pass a `SyncOptions.checkpoint` store (interface `SyncCheckpointStore`, with
-an in-memory reference implementation `InMemoryCheckpointStore` — same
-"bring your own persistence" pattern as sep10-auth's `RevocationStore`) and
+Pass a `SyncOptions.checkpoint` store (interface `CheckpointStore`, with
+`FileCheckpointStore`, `RedisCheckpointStore`, and an in-memory reference
+implementation `InMemoryCheckpointStore`) and
 the sync records each address as it finishes: clean addresses right after
 the provider check, flagged addresses only once their denylist write
 succeeds. On a later run with `resume: true`, any address the checkpoint
@@ -66,6 +185,140 @@ already reports as complete is skipped (reported in `SyncResult.skipped`)
 instead of being re-checked and re-written — so a large sync that crashed
 after writing 500 of 2000 addresses picks up from 501 rather than paying
 the fees to re-write the first 500.
+
+### Persisting checkpoints to a file
+
+`FileCheckpointStore(path, logger?)` persists completed addresses as a JSON
+array. Writes are atomic (written to `<path>.tmp`, then renamed), and a
+corrupt or truncated file is moved aside to `<path>.corrupt-<timestamp>` with a
+warning instead of crashing the sync. From the CLI, pass `--checkpoint <path>`
+to enable it for a live sync (resume is automatic).
+
+### Durable audit log (JSONL)
+
+`createJsonlAuditLogger(path, { fsync? })` returns an `AuditLogger` that
+appends one JSON line (with its ISO 8601 `timestamp`) per denylist write to an
+append-only file. Writes are serialized so concurrent events never interleave;
+set `fsync: true` to flush each line to disk. From the CLI, use
+`--audit-log <path>`.
+
+### Remote audit sinks (S3 / GCS)
+
+Local JSONL files disappear with ephemeral containers. `createS3AuditLogger`
+and `createGcsAuditLogger` implement the same `AuditLogger` interface, writing
+one immutable JSON object per event under `prefix/YYYY/MM/DD/`. Credentials
+come from the AWS default credential chain / GCP ADC; the cloud SDKs
+(`@aws-sdk/client-s3`, `@google-cloud/storage`) are loaded lazily and clients
+can be injected for tests. From the CLI:
+
+```sh
+sanctions-sync --audit-s3 s3://my-bucket/audit/sanctions --audit-gcs gs://my-bucket/audit
+```
+
+Multiple sinks can be combined with `combineAuditLoggers(...)`; every event is
+delivered to all of them. Sink failures never fail a successful on-chain
+write — they are reported through the writer's `logger.error`.
+
+### Machine-readable CLI output (`--json`)
+
+With `--json`, stdout contains only the final `SyncResult` as JSON and all
+progress logs go to stderr, so CI and cron wrappers can pipe it straight into
+`jq`. Exit codes are unchanged.
+
+### Sync notifications
+
+Pass a `SyncNotifier` as `SyncOptions.notifier` to be told when a sync
+completes or throws. The built-in `WebhookNotifier` POSTs a Slack-compatible
+JSON payload (`{ text, status, checked, added, failed, invalid, removed, ... }`)
+to an incoming webhook or any JSON webhook endpoint. Addresses are redacted
+(`GABC…WXYZ`) in both the message and the structured fields; full Stellar
+addresses are never sent. Notification failures are logged but never break a
+sync.
+
+```ts
+import { syncSanctionsToDenylist, WebhookNotifier } from 'sanctions-oracle';
+
+await syncSanctionsToDenylist({
+  provider,
+  addresses,
+  writer,
+  notifier: new WebhookNotifier(process.env.SANCTIONS_ORACLE_NOTIFY_WEBHOOK!),
+});
+```
+
+From the CLI, use `--notify-webhook <url>` or set
+`SANCTIONS_ORACLE_NOTIFY_WEBHOOK`. Custom destinations can implement the
+`SyncNotifier` interface (`notify(notification): void | Promise<void>`).
+
+### Tamper-evident sync reports
+
+`signReport(report, key)` produces a `SignedReport` containing the original
+report, its SHA-256 digest, the signer's `G...` public key, and a base64 Ed25519
+signature over the canonical JSON bytes (object keys are sorted recursively so
+the same report always signs to the same bytes). Configure the key with a
+Stellar `Keypair` or an `S...` secret string, e.g. from
+`SANCTIONS_ORACLE_REPORT_SIGNING_KEY`. `verifyReportSignature(signed, expectedPublicKey?)`
+checks the digest and signature and returns `false` for tampered or malformed
+input.
+
+```ts
+import { Keypair } from '@stellar/stellar-sdk';
+import { signReport, verifyReportSignature } from 'sanctions-oracle';
+
+const key = Keypair.fromSecret(process.env.SANCTIONS_ORACLE_REPORT_SIGNING_KEY!);
+const signed = signReport(result, key);
+if (!verifyReportSignature(signed, key.publicKey())) {
+  throw new Error('Sync report signature is invalid');
+}
+// Store or publish JSON.stringify(signed) as the tamper-evident record.
+```
+
+### Example: Chainalysis provider
+
+[`examples/providers/chainalysis.ts`](../examples/providers/chainalysis.ts)
+adapts the free Chainalysis sanctions screening API to `SanctionsProvider`
+(API key via `CHAINALYSIS_API_KEY`, response mapping, and
+`RateLimitedSanctionsProvider` wrapping).
+
+## Using `OpenSanctionsProvider`
+
+`OpenSanctionsProvider` is a built-in provider backed by
+[OpenSanctions](https://www.opensanctions.org/), which aggregates many
+official sanctions and watchlists (including crypto wallet identifiers)
+behind a single API. One provider therefore covers several jurisdictions.
+
+```ts
+import { OpenSanctionsProvider, syncSanctionsToDenylist } from 'sanctions-oracle';
+
+const provider = new OpenSanctionsProvider({
+  apiKey: process.env.OPENSANCTIONS_API_KEY!, // optional for the public dataset
+});
+
+await syncSanctionsToDenylist({ provider, addresses, writer });
+```
+
+| Option | Description |
+|---|---|
+| `apiKey` | OpenSanctions API key, sent as `Authorization: ApiKey <key>`. Defaults to the `OPENSANCTIONS_API_KEY` environment variable. Optional when querying the public dataset. |
+| `apiBaseUrl` | Base URL of the OpenSanctions API. Defaults to `https://api.opensanctions.org`. A trailing slash is stripped automatically. |
+| `dataset` | Dataset to query (e.g. `default`, `sanctions`, `crypto`). Defaults to `default`. |
+| `timeoutMs` | Request timeout in milliseconds. Defaults to `5000`. Implemented via `AbortController`. |
+| `fetchImpl` | Injectable `fetch` implementation. Defaults to the global `fetch`. Override in tests to avoid real network I/O. |
+| `cache` | Optional `ProviderResultCache` used to memoize per-address lookups (see [Caching provider results](#caching-provider-results-providerresultcache)). |
+
+The provider queries the OpenSanctions `/search/<dataset>` endpoint with the
+address as the search term and filters the response to entities that carry a
+**Stellar address identifier** (`G...` Stellar account IDs, matched via
+`normalizeStellarAddress()`), so hits on unrelated identifiers (names,
+other chains' wallets) are ignored. An address is reported as flagged only
+when a matching entity is found; `source` is the OpenSanctions entity ID(s)
+that matched, or `"opensanctions"` when the API returns no entity IDs.
+
+On non-2xx responses the provider throws an error including the HTTP status
+and the address; network failures and timeouts throw a descriptive error that
+`syncSanctionsToDenylist`'s retry logic handles. Wrap it in
+`RateLimitedSanctionsProvider` and/or `CircuitBreakerSanctionsProvider` for
+production use against the hosted API.
 
 ## The `SanctionsProvider` interface
 
@@ -75,7 +328,7 @@ export interface SanctionsProvider {
 }
 ```
 
-Implement this to plug in a real data source. For a detailed, copy-pasteable example of a REST-backed provider, see the `SanctionsProvider` JSDoc `@example` block in [`src/SanctionsProvider.ts`](./src/SanctionsProvider.ts) — it includes error handling and can serve as a template for integrating your own watchlist API.
+Implement this to plug in a real data source. For a production-ready starting point, use the built-in {@link RestSanctionsProvider} (see its constructor options for `apiBaseUrl`, `apiKey`, `timeoutMs`, and `fetchImpl`). You can also write a custom implementation — see the {@link SanctionsProvider} interface JSDoc for a minimal example.
 
 A minimal implementation:
 
@@ -94,6 +347,42 @@ Anything conforming to this interface — a REST client, a cache in front of
 multiple upstream lists, a local CSV loader — can be passed to
 `syncSanctionsToDenylist` in place of `MockSanctionsProvider`.
 
+## Using `RestSanctionsProvider`
+
+`RestSanctionsProvider` is a reference REST-backed implementation of
+`SanctionsProvider` that calls a configurable HTTP endpoint for each
+address. It is suitable as a closer-to-production starting point than
+`MockSanctionsProvider`.
+
+```ts
+import { RestSanctionsProvider, syncSanctionsToDenylist } from 'sanctions-oracle';
+
+const provider = new RestSanctionsProvider({
+  apiBaseUrl: 'https://api.watchlist-provider.com',
+  apiKey: process.env.WATCHLIST_API_KEY!,
+});
+
+await syncSanctionsToDenylist({ provider, addresses, writer });
+```
+
+| Option | Description |
+|---|---|
+| `apiBaseUrl` | Base URL of the watchlist REST API (e.g. `https://api.watchlist-provider.com`). A trailing slash is stripped automatically. |
+| `apiKey` | API key sent as a `Bearer` token in the `Authorization` header. |
+| `timeoutMs` | Request timeout in milliseconds. Defaults to `5000`. Implemented via `AbortController`. |
+| `fetchImpl` | Injectable `fetch` implementation. Defaults to the global `fetch`. Override in tests to avoid real network I/O. |
+
+The provider issues a `GET <apiBaseUrl>/check?address=<address>` request and maps the JSON response to `{ flagged, source }`:
+
+- `flagged` — taken from `response.is_flagged`
+- `source` — the `response.lists` array joined by commas, or
+  `"external-watchlist-api"` when the list is empty
+
+On non-2xx responses the provider throws an error including the HTTP
+status and the address. On network failures or timeouts it throws a
+descriptive error message that `syncSanctionsToDenylist`'s retry
+logic (see [Resuming an interrupted sync](#resuming-an-interrupted-sync)) can handle.
+
 ## Cache and concurrency behavior
 
 `syncSanctionsToDenylist` supports both an optional `cache` (`ProviderResultCache`)
@@ -108,6 +397,192 @@ This is intentionally documented behavior rather than relying on the input array
 being de-duplicated in advance; the per-address check is now safe even if a caller
 passes the same address multiple times or two tasks reach the same cache miss at
 once.
+
+### Caching provider results (`ProviderResultCache`)
+
+Pass a `ProviderResultCache` as `SyncOptions.cache` to skip redundant
+`checkAddress` calls for addresses checked recently — useful for frequent
+sync jobs over largely-overlapping address sets against a rate-limited API.
+Entries expire after a TTL (default **1 hour**, `3_600_000` ms); an optional
+second argument caps the number of entries (least-recently-used eviction).
+
+```ts
+import { ProviderResultCache, syncSanctionsToDenylist } from 'sanctions-oracle';
+
+// Reuse one cache instance across sync runs.
+const cache = new ProviderResultCache(15 * 60_000, 10_000); // 15 min TTL, max 10k entries
+
+await syncSanctionsToDenylist({ provider, addresses, writer, cache });
+```
+
+`cache.delete(address)` drops a single stale entry and `cache.clear()`
+empties the cache.
+
+### Persistent provider cache across runs
+
+`ProviderResultCache` is in-memory only: every sync run starts cold and
+re-fetches every provider in full. To cut provider load and speed up runs
+when upstream lists have not changed, use a persistent cache backed by a
+`ProviderCacheStore`:
+
+- `FileProviderCacheStore(path)` — stores entries as JSON alongside the
+  checkpoint file. Writes are atomic (written to `<path>.tmp`, then renamed),
+  and a corrupt or truncated file is moved aside to
+  `<path>.corrupt-<timestamp>` with a warning instead of crashing the sync.
+- `RedisProviderCacheStore({ client, prefix? })` — stores entries in Redis
+  under `<prefix>:<provider>:<address>` keys with a TTL.
+
+```ts
+import {
+  FileProviderCacheStore,
+  PersistentProviderCache,
+  syncSanctionsToDenylist,
+} from 'sanctions-oracle';
+
+const cache = new PersistentProviderCache({
+  store: new FileProviderCacheStore('./.sanctions-cache.json'),
+  ttlMs: 6 * 60 * 60_000, // 6 hours (default: 1 hour)
+});
+
+await syncSanctionsToDenylist({ provider, addresses, writer, cache });
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `store` | — | Backing `ProviderCacheStore` (`FileProviderCacheStore` or `RedisProviderCacheStore`). |
+| `ttlMs` | `3_600_000` | How long a cached result stays valid. Entries older than the TTL are re-fetched. |
+| `providerId` | provider name | Cache key namespace, so several providers can share one store. |
+
+**Conditional requests.** Where a provider supports it (e.g.
+`OpenSanctionsProvider` and `RestSanctionsProvider`), the cache stores the
+response `ETag` / `Last-Modified` header alongside the result and sends it
+back as `If-None-Match` / `If-Modified-Since` on the next run. A `304 Not
+Modified` response refreshes the entry's TTL without re-downloading the body.
+
+**From the CLI**, the persistent cache is enabled by default at
+`--cache-file <path>` (default `.sanctions-cache.json`, next to the
+checkpoint file). Pass `--cache-ttl <ms>` to change the TTL and
+`--no-cache` to disable the persistent cache entirely for a run (useful for
+one-off audits that must see fresh provider data).
+
+### Concurrency and progress logging
+
+| Option | Default | Description |
+|---|---|---|
+| `concurrency` | unbounded | Maximum number of in-flight `provider.checkAddress` calls. Set it to avoid overwhelming a rate-limited upstream API. |
+| `progressInterval` | `100` | Emit a `Progress: <checked>/<total> addresses checked` log every N addresses. Requires `logger`. |
+
+```ts
+await syncSanctionsToDenylist({
+  provider,
+  addresses,
+  writer,
+  concurrency: 5,
+  logger,
+  progressInterval: 500,
+});
+```
+
+## Rate limiting with `RateLimitedSanctionsProvider`
+
+`RateLimitedSanctionsProvider` wraps any `SanctionsProvider` and adds
+429-aware truncated exponential backoff (with jitter) plus optional
+concurrency limiting — intended for commercial watchlist APIs such as
+Chainalysis, Elliptic, or TRM Labs that enforce per-key rate limits.
+
+```ts
+import { RateLimitedSanctionsProvider, syncSanctionsToDenylist } from 'sanctions-oracle';
+import { MyRestProvider } from './myRestProvider';
+
+const provider = new RateLimitedSanctionsProvider(new MyRestProvider(), {
+  maxRetries:  5,       // give up after 5 attempts (default: 4)
+  baseDelayMs: 500,     // first back-off window in ms (default: 250)
+  maxDelayMs:  30_000,  // cap individual delay at 30 s (default: 16 000)
+  concurrency: 3,       // at most 3 in-flight requests (default: unlimited)
+});
+
+await syncSanctionsToDenylist({ provider, addresses, writer });
+```
+
+Backoff: `delay = min(baseDelayMs × 2^attempt, maxDelayMs) + jitter [0, baseDelayMs)`.
+After `maxRetries` attempts the last error is re-thrown.
+
+**`concurrency` here vs. `SyncOptions.concurrency`:** the wrapper's
+`concurrency` only limits calls that are actually issued in parallel. If
+`syncSanctionsToDenylist` runs with its default (sequential) concurrency, the
+wrapper's limit has no effect. When you raise `SyncOptions.concurrency`, the
+wrapper's `concurrency` acts as a tighter cap on requests reaching the
+upstream API — useful when the same wrapped provider is shared across
+several concurrent sync jobs.
+
+## Metrics and tracing
+
+`syncSanctionsToDenylist` accepts optional `metrics` and `tracer` options.
+Both default to no-op implementations with zero overhead.
+
+- `metrics` — a Prometheus-compatible `MetricsRegistry` recording a
+  per-phase/outcome counter and a latency histogram.
+- `tracer` — an OpenTelemetry-compatible `DefaultTracer` that emits one span
+  per operation to a pluggable `exporter`. Stellar addresses are **not**
+  attached to spans unless `redactPayload: false` is set on the tracer.
+
+Tracked phases: `address_check` (each `provider.checkAddress` call) and
+`denylist_write` (each `add_to_denylist` submission).
+
+```ts
+import { MetricsRegistry, DefaultTracer, syncSanctionsToDenylist } from 'sanctions-oracle';
+
+const metrics = new MetricsRegistry();
+const tracer = new DefaultTracer({ exporter: async (span) => console.log(span) });
+
+await syncSanctionsToDenylist({ provider, addresses, writer, metrics, tracer });
+
+// Serve this from your /metrics endpoint.
+console.log(metrics.expose());
+```
+
+Sample `expose()` output:
+
+```
+# HELP sanctions_oracle_requests_total Total requests by phase and outcome
+# TYPE sanctions_oracle_requests_total counter
+sanctions_oracle_requests_total{phase="address_check",outcome="success"} 42
+sanctions_oracle_requests_total{phase="denylist_write",outcome="success"} 3
+# HELP sanctions_oracle_duration_ms Histogram of phase durations (ms)
+# TYPE sanctions_oracle_duration_ms histogram
+sanctions_oracle_duration_ms_bucket{phase="address_check",le="100"} 40
+...
+```
+
+### Provider freshness gauge
+
+Pass the same registry to `ProviderRegistry` (used as the sync `provider`) to
+record a per-provider gauge of the last successful fetch time:
+
+```ts
+const metrics = new MetricsRegistry();
+const registry = new ProviderRegistry({ policy: 'any-flag-wins', metrics });
+registry.register('ofac-style', ofacProvider);
+
+await syncSanctionsToDenylist({ provider: registry, addresses, writer, metrics });
+// sanctions_oracle_provider_last_success_timestamp_seconds{provider="ofac-style"} 1764000000.000
+```
+
+Failures never advance the timestamp. Example Prometheus alert rule for stale
+provider data:
+
+```yaml
+groups:
+  - name: sanctions-oracle-provider-freshness
+    rules:
+      - alert: SanctionsProviderDataStale
+        expr: time() - sanctions_oracle_provider_last_success_timestamp_seconds{provider=~".+"} > 3600
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: "Sanctions provider {{ $labels.provider }} has not fetched successfully in over 1h"
+```
 
 ## Running multiple providers with `ProviderRegistry`
 
@@ -148,32 +623,33 @@ fill in the `sanctions-oracle` variables before running a live sync:
 | `STELLAR_RPC_URL` | `--rpc-url` | Soroban RPC endpoint |
 | `STELLAR_NETWORK_PASSPHRASE` | `--network-passphrase` | Must match the network the RPC endpoint serves |
 | `DENYLIST_GATE_CONTRACT_ID` | `--contract-id` | Deployed `denylist-gate` contract to write flagged addresses into |
-| `SANCTIONS_SOURCE_SECRET` | `--secret-key` | Signing keypair that funds and signs denylist transactions |
+| `SANCTIONS_ORACLE_SECRET_KEY` | `--secret-key` | Signing keypair that funds and signs denylist transactions (preferred over the CLI flag, which is visible in shell history) |
+| `OPENSANCTIONS_API_KEY` | `--opensanctions-api-key` | API key for `OpenSanctionsProvider` (optional for the public dataset) |
 
 See the comments in `.env.example` for allowed values and testnet guidance.
 
 Dry-run mode (`--dry-run`) does not require `DENYLIST_GATE_CONTRACT_ID` or
 `SANCTIONS_SOURCE_SECRET` — it only logs planned calls without touching the network.
 
-## End-to-end example: custom provider with syncSanctionsToDenylist
+## End-to-end example: RestSanctionsProvider with syncSanctionsToDenylist
 
-This example shows how to wire a custom `SanctionsProvider` with
-`syncSanctionsToDenylist` to check a list of addresses and submit them to
-a denylist contract:
+This example shows how to wire the built-in `RestSanctionsProvider`
+with `syncSanctionsToDenylist` to check a list of addresses against
+a watchlist REST API and submit flagged ones to a denylist contract:
 
 ```ts
-import { syncSanctionsToDenylist, createRpcDenylistWriter, SanctionsProvider } from 'sanctions-oracle';
+import {
+  RestSanctionsProvider,
+  syncSanctionsToDenylist,
+  createRpcDenylistWriter,
+} from 'sanctions-oracle';
 import { Keypair } from '@stellar/stellar-sdk';
 
-// 1. Implement your custom SanctionsProvider
-// (For a realistic REST-backed example, see the @example block in src/SanctionsProvider.ts)
-class MyCustomProvider implements SanctionsProvider {
-  async checkAddress(address: string) {
-    // Your watchlist logic here
-    const flagged = await myWatchlistApi.lookup(address);
-    return { flagged: Boolean(flagged), source: 'my-watchlist-api' };
-  }
-}
+// 1. Create a REST-backed provider
+const provider = new RestSanctionsProvider({
+  apiBaseUrl: 'https://api.watchlist-provider.com',
+  apiKey: process.env.WATCHLIST_API_KEY!,
+});
 
 // 2. Create a writer that submits to your denylist contract
 const writer = createRpcDenylistWriter({
@@ -185,7 +661,7 @@ const writer = createRpcDenylistWriter({
 
 // 3. Sync: check addresses and write flagged ones to denylist
 const result = await syncSanctionsToDenylist({
-  provider: new MyCustomProvider(),
+  provider,
   addresses: ['GABC...', 'GDEF...'],
   writer,
   dryRun: false,
@@ -430,6 +906,31 @@ This builds, signs, and submits one `add_to_denylist` invocation per
 flagged address using `@stellar/stellar-sdk`'s `Contract`,
 `TransactionBuilder`, and `rpc.Server`.
 
+### Fee estimate in dry-run
+
+Pass `--contract-id`, `--rpc-url`, `--network-passphrase` and the secret key
+together with `--dry-run` to simulate one representative `add_to_denylist`
+transaction (nothing is signed or submitted). The fee is multiplied by the
+number of pending writes and reported both in the log output and as
+`feeEstimate` (`pendingWrites`, `perTxFeeStroops`, `totalFeeStroops`,
+`totalFeeXlm`) in the JSON report. A simulation failure is reported as
+`feeEstimate.error` and does not fail the dry-run. Programmatically, pass
+`feeEstimator: createRpcFeeEstimator({...})` to `syncSanctionsToDenylist`.
+
+### Scheduled syncs
+
+Run the CLI with `--every <duration>` for a built-in scheduler, e.g.
+`--every 15m --jitter 1m`. Each tick adds a random delay of up to the jitter
+amount to avoid synchronized thundering herds, and an exclusive lock file
+(prevent overlapping runs); a tick that finds the lock held is skipped. The
+default lock lives in the OS temp directory per user; set `--lock-file <path>`
+or `SANCTIONS_ORACLE_SCHEDULER_LOCK` to share it across replicas. Programmatic
+callers can use `runScheduler({ everyMs, jitterMs, run })`.
+
+See [`docs/deploy/`](../docs/deploy/README.md) for a Kubernetes CronJob and a
+systemd service + timer; the Helm chart in [`charts/sanctions-oracle`](../charts/sanctions-oracle)
+uses the CronJob approach.
+
 ## Troubleshooting
 
 - **`addToDenylist should not be called in dry-run mode` error** — This
@@ -507,3 +1008,52 @@ flagged address using `@stellar/stellar-sdk`'s `Contract`,
 - Root repo [README](../README.md)
 - [compliance-primitives](https://github.com/stellar-compliance-kit/compliance-primitives) —
   the Soroban contracts (including `denylist-gate`) this package talks to.
+
+## Circuit breaker
+
+Wrap any provider with `CircuitBreakerSanctionsProvider` so a dead upstream fails fast instead of every address waiting out the full retry cycle. It composes with `RateLimitedSanctionsProvider` and `ProviderRegistry`.
+
+```ts
+const provider = new CircuitBreakerSanctionsProvider(
+  new RateLimitedSanctionsProvider(rest),
+  { failureThreshold: 5, cooldownMs: 30_000, name: 'rest' },
+);
+provider.renderPrometheus(); // provider_circuit_state{provider="rest"} 0|1|2 (closed|half-open|open)
+```
+
+## Pluggable signer (KMS/HSM)
+
+`createRpcDenylistWriter` accepts any `Signer` (`{ publicKey(): string; sign(txHash: Buffer): Promise<Buffer> }`) via `signer` or `sourceKeypair`. Passing a `Keypair` keeps working unchanged (it is wrapped in `KeypairSigner`).
+
+Example AWS KMS signer (Ed25519 key, `@aws-sdk/client-kms`):
+
+```ts
+import { KMSClient, SignCommand } from '@aws-sdk/client-kms';
+import type { Signer } from 'sanctions-oracle';
+
+const kms = new KMSClient({});
+const kmsSigner: Signer = {
+  publicKey: () => process.env.ORACLE_PUBLIC_KEY!, // G... address of the KMS key
+  async sign(txHash) {
+    const { Signature } = await kms.send(
+      new SignCommand({
+        KeyId: process.env.ORACLE_KMS_KEY_ID!,
+        Message: txHash,
+        MessageType: 'RAW',
+        SigningAlgorithm: 'ED25519_SHA_512',
+      }),
+    );
+    return Buffer.from(Signature!);
+  },
+};
+
+const writer = createRpcDenylistWriter({ rpcUrl, networkPassphrase, contractId, signer: kmsSigner });
+```
+
+## Fee-bump transactions
+
+Set `feeSource` (a `Keypair` or `Signer`) on the writer, or `SANCTIONS_ORACLE_FEE_SOURCE_SECRET_KEY` for the CLI, and each transaction is wrapped in a `FeeBumpTransaction` paid by that account. The oracle key then only authorizes the call and needs no XLM for fees. Dry-run never builds or submits transactions.
+
+## Max duration
+
+`SyncOptions.maxDurationMs` / `--max-duration <ms>` sets a hard deadline. When it elapses no new checks start, in-flight checks finish, flagged addresses are written and checkpointed, and the result reports `deadlineExceeded: true` plus `unprocessed`. The CLI then exits with code **3** (`EXIT_CODE_DEADLINE_EXCEEDED`).

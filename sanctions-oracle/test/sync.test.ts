@@ -1,10 +1,27 @@
 import * as fs from 'fs';
-import { syncSanctionsToDenylist, DenylistWriter, ProviderResultCache, AuditLogEntry, Logger, createRpcDenylistWriter, parseArgs, CliArgs, runCli } from '../src/sync';
+import { Keypair } from '@stellar/stellar-sdk';
+import {
+  syncSanctionsToDenylist,
+  DenylistWriter,
+  ProviderResultCache,
+  AuditLogEntry,
+  Logger,
+  createRpcDenylistWriter,
+  parseArgs,
+  CliArgs,
+  runCli,
+} from '../src/sync';
 import { MockSanctionsProvider, MOCK_FLAGGED_ADDRESSES } from '../src/mockProvider';
 import { SanctionsProvider } from '../src/SanctionsProvider';
 
 const FLAGGED_ADDRESS = Object.keys(MOCK_FLAGGED_ADDRESSES)[0];
-const CLEAN_ADDRESS = 'GDNOTPRESENTINANYMOCKWATCHLISTAAAAAAAAAAAAAAAAAAAAAAAAAA';
+/** Distinct, well-formed G... keys (sync rejects malformed addresses before checking). */
+function validAddress(i: number): string {
+  const seed = Buffer.alloc(32);
+  seed.writeUInt32BE(i + 1, 0);
+  return Keypair.fromRawEd25519Seed(seed).publicKey();
+}
+const CLEAN_ADDRESS = 'GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57';
 const instantSleep = async (): Promise<void> => {};
 
 function makeFakeWriter(): DenylistWriter & { addToDenylist: jest.Mock } {
@@ -242,7 +259,7 @@ describe('syncSanctionsToDenylist', () => {
   it('returns correct statistics for mixed clean and flagged addresses', async () => {
     const provider = new MockSanctionsProvider();
     const writer = makeFakeWriter();
-    const cleanAddresses = ['GCLEAN1AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 'GCLEAN2AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'];
+    const cleanAddresses = [validAddress(1), validAddress(2)];
     const allAddresses = [FLAGGED_ADDRESS, ...cleanAddresses];
 
     const result = await syncSanctionsToDenylist({
@@ -368,7 +385,7 @@ describe('syncSanctionsToDenylist', () => {
   });
 
   it('issue #60: emits progress logs at specified intervals', async () => {
-    const addresses = Array.from({ length: 350 }, (_, i) => `GADDRESS${i}000000000000000000000000000000000`);
+    const addresses = Array.from({ length: 350 }, (_, i) => validAddress(1000 + i));
     const provider: SanctionsProvider = {
       checkAddress: jest.fn().mockResolvedValue({ flagged: false, source: 'test' }),
     };
@@ -391,7 +408,7 @@ describe('syncSanctionsToDenylist', () => {
   });
 
   it('issue #60: uses default progressInterval of 100 if logger is provided', async () => {
-    const addresses = Array.from({ length: 250 }, (_, i) => `GADDRESS${i}000000000000000000000000000000000`);
+    const addresses = Array.from({ length: 250 }, (_, i) => validAddress(1000 + i));
     const provider: SanctionsProvider = {
       checkAddress: jest.fn().mockResolvedValue({ flagged: false, source: 'test' }),
     };
@@ -411,7 +428,7 @@ describe('syncSanctionsToDenylist', () => {
   });
 
   it('issue #57: processes addresses concurrently with specified concurrency limit', async () => {
-    const addresses = [FLAGGED_ADDRESS, CLEAN_ADDRESS, 'GOTHER0000000000000000000000000000000'];
+    const addresses = [FLAGGED_ADDRESS, CLEAN_ADDRESS, validAddress(3)];
     const checkAddressSpy = jest.fn().mockResolvedValue({ flagged: false, source: 'test' });
     const provider: SanctionsProvider = {
       checkAddress: checkAddressSpy,
@@ -430,7 +447,7 @@ describe('syncSanctionsToDenylist', () => {
   });
 
   it('issue #57: respects concurrency limit to avoid overwhelming provider', async () => {
-    const addresses = Array.from({ length: 10 }, (_, i) => `GADDRESS${i}000000000000000000000000000000000`);
+    const addresses = Array.from({ length: 10 }, (_, i) => validAddress(1000 + i));
     let maxConcurrent = 0;
     let currentConcurrent = 0;
 
@@ -464,7 +481,9 @@ describe('syncSanctionsToDenylist', () => {
     };
 
     const mockKeypair = {
-      publicKey: jest.fn().mockReturnValue('GBUQWP3BOUZX34ULNQG23RQ6F4BVWCIBIT2MYWYTE2VJ5C5TCVDPJJAH'),
+      publicKey: jest
+        .fn()
+        .mockReturnValue('GD6ROJBYLKQMOW3E7N4M2YBPUHMZD7PL65VRHRMO24BOVSBV5H3BQRSL'),
       sign: jest.fn(),
     };
 
@@ -568,7 +587,12 @@ describe('Audit logging', () => {
   it('audit logger receives entries with correct fields', async () => {
     const provider = new MockSanctionsProvider();
     const auditLogs: AuditLogEntry[] = [];
-    const writer: DenylistWriter & { addToDenylistWithSource?: (address: string, source: string) => Promise<{ hash: string; auditLog?: AuditLogEntry }> } = {
+    const writer: DenylistWriter & {
+      addToDenylistWithSource?: (
+        address: string,
+        source: string,
+      ) => Promise<{ hash: string; auditLog?: AuditLogEntry }>;
+    } = {
       addToDenylist: jest.fn().mockResolvedValue({ hash: 'fakehash' }),
       addToDenylistWithSource: jest.fn(async (address: string, source: string) => {
         const entry: AuditLogEntry = {
@@ -600,7 +624,12 @@ describe('Audit logging', () => {
   it('audit logging is skipped in dry-run mode', async () => {
     const provider = new MockSanctionsProvider();
     const auditLogs: AuditLogEntry[] = [];
-    const writer: DenylistWriter & { addToDenylistWithSource?: (address: string, source: string) => Promise<{ hash: string; auditLog?: AuditLogEntry }> } = {
+    const writer: DenylistWriter & {
+      addToDenylistWithSource?: (
+        address: string,
+        source: string,
+      ) => Promise<{ hash: string; auditLog?: AuditLogEntry }>;
+    } = {
       addToDenylist: jest.fn().mockResolvedValue({ hash: 'fakehash' }),
       addToDenylistWithSource: jest.fn(async (address: string, source: string) => {
         const entry: AuditLogEntry = {
@@ -781,7 +810,8 @@ describe('CLI exit codes for partial vs total sync failure', () => {
     const provider = new MockSanctionsProvider();
 
     const partialSuccessWriter = makeFakeWriter();
-    partialSuccessWriter.addToDenylist = jest.fn()
+    partialSuccessWriter.addToDenylist = jest
+      .fn()
       .mockResolvedValueOnce({ hash: 'hash1' })
       .mockRejectedValueOnce(new Error('Failed'));
 
@@ -876,12 +906,17 @@ describe('CSV address import support', () => {
 describe('parseArgs', () => {
   it('parses all recognized flags', () => {
     const result = parseArgs([
-      '--addresses', '/path/to/addresses.json',
+      '--addresses',
+      '/path/to/addresses.json',
       '--dry-run',
-      '--contract-id', 'CBSXYZ',
-      '--rpc-url', 'https://soroban-testnet.stellar.org',
-      '--network-passphrase', 'Test SDF Network ; September 2015',
-      '--secret-key', 'SBXXXXXXXX',
+      '--contract-id',
+      'CBSXYZ',
+      '--rpc-url',
+      'https://soroban-testnet.stellar.org',
+      '--network-passphrase',
+      'Test SDF Network ; September 2015',
+      '--secret-key',
+      'SBXXXXXXXX',
     ]);
 
     expect(result.addressesPath).toBe('/path/to/addresses.json');
@@ -892,6 +927,10 @@ describe('parseArgs', () => {
     expect(result.secretKey).toBe('SBXXXXXXXX');
   });
 
+  it('rejects a missing value instead of consuming the next flag', () => {
+    expect(() => parseArgs(['--addresses', '--dry-run'])).toThrow('Missing value for --addresses');
+    expect(() => parseArgs(['--rpc-url'])).toThrow('Missing value for --rpc-url');
+  });
   it('handles --help flag', () => {
     const result = parseArgs(['--help']);
     expect(result.help).toBe(true);
@@ -904,8 +943,10 @@ describe('parseArgs', () => {
 
   it('ignores unknown flags', () => {
     const result = parseArgs([
-      '--addresses', '/path/to/addresses.json',
-      '--unknown-flag', 'value',
+      '--addresses',
+      '/path/to/addresses.json',
+      '--unknown-flag',
+      'value',
       '--dry-run',
     ]);
 
@@ -950,7 +991,11 @@ describe('runCli', () => {
   describe('addresses file validation', () => {
     it('rejects addresses file with empty string entries', async () => {
       const addressesFile = '/tmp/test-addresses-empty.json';
-      const addresses = ['GTEST1AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', '', 'GTEST2AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'];
+      const addresses = [
+        'GTEST1AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+        '',
+        'GTEST2AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+      ];
       fs.writeFileSync(addressesFile, JSON.stringify(addresses));
 
       await runCli(['--addresses', addressesFile, '--dry-run']);
@@ -967,9 +1012,11 @@ describe('runCli', () => {
       const addresses = [FLAGGED_ADDRESS, CLEAN_ADDRESS, FLAGGED_ADDRESS, CLEAN_ADDRESS];
       fs.writeFileSync(addressesFile, JSON.stringify(addresses));
 
+      const infoSpy = jest.spyOn(console, 'info').mockImplementation(() => undefined);
       await runCli(['--addresses', addressesFile, '--dry-run']);
-
-      const output = consoleLogs.join('\n');
+      // The (non --json) CLI logger writes info-level messages via console.info.
+      const output = infoSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+      infoSpy.mockRestore();
       expect(output).toContain('deduplicating');
       expect(output).toContain('2');
 
@@ -1021,5 +1068,132 @@ describe('runCli', () => {
     expect(output).toContain('Missing required flags for a live sync');
 
     fs.unlinkSync(addressesFile);
+  });
+});
+
+describe('parseArgs reconcile flags', () => {
+  it('parses --reconcile and --denylist-snapshot', () => {
+    const args = parseArgs(['--reconcile', '--denylist-snapshot', 'denylist.json']);
+    expect(args.reconcile).toBe(true);
+    expect(args.denylistSnapshotPath).toBe('denylist.json');
+  });
+
+  it('leaves reconcile off by default', () => {
+    expect(parseArgs([]).reconcile).toBeUndefined();
+  });
+});
+
+describe('issue #1047: sync report JSON schema', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const Ajv = require('ajv');
+  const path = require('path');
+
+  const schemaPath = path.resolve(__dirname, '..', 'sync-report.schema.json');
+  const schema = JSON.parse(fs.readFileSync(schemaPath, 'utf8'));
+  const ajv = new Ajv({ allErrors: true, strict: false });
+  const validate = ajv.compile(schema);
+
+  function expectValid(report: unknown): void {
+    const ok = validate(report);
+    if (!ok) {
+      throw new Error(`Expected report to be valid but got: ${ajv.errorsText(validate.errors)}`);
+    }
+    expect(ok).toBe(true);
+  }
+
+  it('schema file exists and is a valid JSON Schema document', () => {
+    expect(schema).toBeDefined();
+    expect(typeof schema).toBe('object');
+    expect(schema.$schema).toBeDefined();
+    expect(schema.type).toBe('object');
+  });
+
+  it('validates a dry-run report', async () => {
+    const provider = new MockSanctionsProvider();
+    const writer = makeFakeWriter();
+
+    const result = await syncSanctionsToDenylist({
+      provider,
+      addresses: [FLAGGED_ADDRESS, CLEAN_ADDRESS],
+      writer,
+      dryRun: true,
+    });
+
+    expectValid(result);
+  });
+
+  it('validates a live report', async () => {
+    const provider = new MockSanctionsProvider();
+    const writer = makeFakeWriter();
+
+    const result = await syncSanctionsToDenylist({
+      provider,
+      addresses: [FLAGGED_ADDRESS, CLEAN_ADDRESS],
+      writer,
+      dryRun: false,
+    });
+
+    expectValid(result);
+  });
+
+  it('validates a report containing failed addresses', async () => {
+    const provider = makeAlwaysFailingProvider();
+    const writer = makeFakeWriter();
+
+    const result = await syncSanctionsToDenylist({
+      provider,
+      addresses: [FLAGGED_ADDRESS, CLEAN_ADDRESS],
+      writer,
+      dryRun: true,
+      retry: { maxAttempts: 1, sleepFn: instantSleep },
+    });
+
+    expect(result.failed.length).toBeGreaterThan(0);
+    expectValid(result);
+  });
+
+  it('validates a reconcile report with cleared addresses', async () => {
+    const provider = new MockSanctionsProvider();
+    const writer = {
+      ...makeFakeWriter(),
+      removeFromDenylist: jest.fn().mockResolvedValue({ hash: 'removehash' }),
+    };
+
+    const result = await syncSanctionsToDenylist({
+      provider,
+      addresses: [FLAGGED_ADDRESS, CLEAN_ADDRESS],
+      writer,
+      dryRun: false,
+      currentDenylist: [FLAGGED_ADDRESS],
+      reconcile: true,
+    });
+
+    expectValid(result);
+  });
+
+  it('validates a report that includes invalid addresses', async () => {
+    const provider = new MockSanctionsProvider();
+    const writer = makeFakeWriter();
+
+    const result = await syncSanctionsToDenylist({
+      provider,
+      addresses: [FLAGGED_ADDRESS, 'not-a-valid-address'],
+      writer,
+      dryRun: true,
+    });
+
+    expectValid(result);
+  });
+
+  it('rejects a deliberately malformed report', () => {
+    const malformed = {
+      dryRun: 'yes',
+      checked: -1,
+      flagged: 'not-an-array',
+      written: [],
+      failed: [],
+    };
+
+    expect(validate(malformed)).toBe(false);
   });
 });

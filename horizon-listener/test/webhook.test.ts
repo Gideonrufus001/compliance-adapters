@@ -1,5 +1,10 @@
 import { createHmac } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import Ajv from 'ajv';
 import { HttpWebhookSender } from '../src/webhook';
+import { NoopMetricsRegistry } from '../src/metrics';
+import { NoopTracer } from '../src/tracing';
 import type { RawContractEvent } from '../src/eventSource';
 
 function makeEvent(overrides: Partial<RawContractEvent> = {}): RawContractEvent {
@@ -25,7 +30,11 @@ describe('HttpWebhookSender', () => {
     const [url, init] = fetchImpl.mock.calls[0];
     expect(url).toBe('http://localhost:9999/webhook');
     expect(init.method).toBe('POST');
-    expect(init.headers).toEqual({ 'Content-Type': 'application/json' });
+    expect(init.headers).toEqual({
+      'Content-Type': 'application/json',
+      'Idempotency-Key': 'evt-1',
+      'X-Compliance-Schema-Version': '1',
+    });
     expect(JSON.parse(init.body)).toEqual({ event });
   });
 
@@ -43,7 +52,11 @@ describe('HttpWebhookSender', () => {
     await sender.send(makeEvent());
 
     const [, init] = fetchImpl.mock.calls[0];
-    expect(init.headers).toEqual({ 'Content-Type': 'application/json' });
+    expect(init.headers).toEqual({
+      'Content-Type': 'application/json',
+      'Idempotency-Key': 'evt-1',
+      'X-Compliance-Schema-Version': '1',
+    });
   });
 
   it('adds X-Timestamp and a correctly computed X-Signature header when a signing secret is configured', async () => {
@@ -69,6 +82,8 @@ describe('HttpWebhookSender', () => {
 
       expect(init.headers).toEqual({
         'Content-Type': 'application/json',
+        'Idempotency-Key': 'evt-1',
+        'X-Compliance-Schema-Version': '1',
         'X-Timestamp': expectedTimestamp,
         'X-Signature': expectedSignature,
       });
@@ -105,6 +120,36 @@ describe('HttpWebhookSender', () => {
       expect(init.headers['X-Signature']).toBe(
         'sha256=1c7748523c86084c5fb73969db62fe44c64bdbd28da9aa63987badff4f56b1ef',
       );
+    } finally {
+      jest.spyOn(Date, 'now').mockRestore();
+    }
+  });
+
+  it('refreshes the timestamp and signature for each retry attempt', async () => {
+    const fetchImpl = jest
+      .fn()
+      .mockResolvedValueOnce({ ok: false, status: 503 })
+      .mockResolvedValueOnce({ ok: true, status: 200 });
+    const sender = new HttpWebhookSender({
+      url: 'http://localhost:9999/webhook',
+      signingSecret: 'retry-secret',
+      maxRetries: 1,
+      fetchImpl,
+    });
+    const fixedNowMs = 1_700_000_000_000;
+    let nowCalls = 0;
+    jest.spyOn(Date, 'now').mockImplementation(() => {
+      nowCalls += 1;
+      return fixedNowMs + (nowCalls > 2 ? 2000 : 0);
+    });
+    try {
+      await sender.send(makeEvent());
+
+      const firstHeaders = fetchImpl.mock.calls[0][1].headers as Record<string, string>;
+      const secondHeaders = fetchImpl.mock.calls[1][1].headers as Record<string, string>;
+      expect(firstHeaders['X-Timestamp']).toBe('1700000000');
+      expect(secondHeaders['X-Timestamp']).toBe('1700000002');
+      expect(secondHeaders['X-Signature']).not.toBe(firstHeaders['X-Signature']);
     } finally {
       jest.spyOn(Date, 'now').mockRestore();
     }
@@ -502,7 +547,7 @@ describe('HttpWebhookSender', () => {
   describe('metrics and tracer threading (issue #326)', () => {
     it('accepts metrics option in the constructor', () => {
       const fetchImpl = jest.fn().mockResolvedValue({ ok: true, status: 200 });
-      const mockMetrics = { /* metrics registry mock */ } as any;
+      const mockMetrics = new NoopMetricsRegistry();
 
       const sender = new HttpWebhookSender({
         url: 'http://localhost:9999/webhook',
@@ -515,7 +560,7 @@ describe('HttpWebhookSender', () => {
 
     it('accepts tracer option in the constructor', () => {
       const fetchImpl = jest.fn().mockResolvedValue({ ok: true, status: 200 });
-      const mockTracer = { /* tracer mock */ } as any;
+      const mockTracer = new NoopTracer();
 
       const sender = new HttpWebhookSender({
         url: 'http://localhost:9999/webhook',
@@ -528,8 +573,8 @@ describe('HttpWebhookSender', () => {
 
     it('accepts both metrics and tracer together', () => {
       const fetchImpl = jest.fn().mockResolvedValue({ ok: true, status: 200 });
-      const mockMetrics = { /* metrics registry mock */ } as any;
-      const mockTracer = { /* tracer mock */ } as any;
+      const mockMetrics = new NoopMetricsRegistry();
+      const mockTracer = new NoopTracer();
 
       const sender = new HttpWebhookSender({
         url: 'http://localhost:9999/webhook',
@@ -554,8 +599,8 @@ describe('HttpWebhookSender', () => {
 
     it('sends events normally when metrics and tracer are provided', async () => {
       const fetchImpl = jest.fn().mockResolvedValue({ ok: true, status: 200 });
-      const mockMetrics = { /* metrics registry mock */ } as any;
-      const mockTracer = { /* tracer mock */ } as any;
+      const mockMetrics = new NoopMetricsRegistry();
+      const mockTracer = new NoopTracer();
 
       const sender = new HttpWebhookSender({
         url: 'http://localhost:9999/webhook',
@@ -571,6 +616,127 @@ describe('HttpWebhookSender', () => {
       const [, init] = fetchImpl.mock.calls[0];
       const sentEvent = JSON.parse(init.body).event;
       expect(sentEvent.id).toBe('evt-metrics-trace-test');
+    });
+  });
+
+  describe('webhook payload contract (issue #1046)', () => {
+    const schemaDir = join(__dirname, '..', 'schemas');
+
+    function loadSchema(version: number): object {
+      return JSON.parse(readFileSync(join(schemaDir, `v${version}.json`), 'utf8'));
+    }
+
+    function makeValidator(version: number) {
+      const ajv = new Ajv({ allErrors: true, strict: false });
+      return ajv.compile(loadSchema(version));
+    }
+
+    async function captureBody(sender: HttpWebhookSender, event: RawContractEvent): Promise<any> {
+      const fetchImpl = (sender as any).fetchImpl ?? (sender as any).options?.fetchImpl;
+      const calls = fetchImpl.mock.calls;
+      await sender.send(event);
+      const [, init] = calls[calls.length - 1];
+      return JSON.parse(init.body);
+    }
+
+    it('has a JSON Schema for every supported WEBHOOK_SCHEMA_VERSION', () => {
+      const versions = HttpWebhookSender.SUPPORTED_SCHEMA_VERSIONS;
+      expect(Array.isArray(versions)).toBe(true);
+      expect(versions.length).toBeGreaterThan(0);
+      for (const version of versions) {
+        expect(() => loadSchema(version)).not.toThrow();
+      }
+    });
+
+    it('validates a single-event payload against the schema', async () => {
+      const fetchImpl = jest.fn().mockResolvedValue({ ok: true, status: 200 });
+      const sender = new HttpWebhookSender({ url: 'http://localhost:9999/webhook', fetchImpl });
+      const version = HttpWebhookSender.WEBHOOK_SCHEMA_VERSION;
+      const validate = makeValidator(version);
+
+      const event = makeEvent();
+      await sender.send(event);
+
+      const [, init] = fetchImpl.mock.calls[0];
+      const body = JSON.parse(init.body);
+      expect(validate(body)).toBe(true);
+      expect(validate.errors).toBeNull();
+    });
+
+    it('validates a batched payload against the schema', async () => {
+      const fetchImpl = jest.fn().mockResolvedValue({ ok: true, status: 200 });
+      const sender = new HttpWebhookSender({ url: 'http://localhost:9999/webhook', fetchImpl });
+      const version = HttpWebhookSender.WEBHOOK_SCHEMA_VERSION;
+      const validate = makeValidator(version);
+
+      const events = [
+        makeEvent({ id: 'evt-1' }),
+        makeEvent({ id: 'evt-2', ledger: 101 }),
+        makeEvent({ id: 'evt-3', topic: ['denylist_removed'] }),
+      ];
+      await sender.sendBatch(events);
+
+      const [, init] = fetchImpl.mock.calls[0];
+      const body = JSON.parse(init.body);
+      expect(validate(body)).toBe(true);
+      expect(validate.errors).toBeNull();
+    });
+
+    it('rejects a payload missing required fields', () => {
+      const version = HttpWebhookSender.WEBHOOK_SCHEMA_VERSION;
+      const validate = makeValidator(version);
+      expect(validate({})).toBe(false);
+    });
+  });
+
+  describe('constructor validation', () => {
+    it('throws when URL is malformed (missing protocol)', () => {
+      const fetchImpl = jest.fn();
+      expect(() => {
+        new HttpWebhookSender({ url: 'localhost:9999/webhook', fetchImpl });
+      }).toThrow(/must start with http:\/\/ or https:\/\//);
+    });
+
+    it('throws when URL is empty string', () => {
+      const fetchImpl = jest.fn();
+      expect(() => {
+        new HttpWebhookSender({ url: '', fetchImpl });
+      }).toThrow(/invalid URL/);
+    });
+
+    it('throws when URL contains invalid characters', () => {
+      const fetchImpl = jest.fn();
+      expect(() => {
+        new HttpWebhookSender({ url: 'http://local host/webhook', fetchImpl });
+      }).toThrow(/invalid URL/);
+    });
+
+    it('accepts valid http:// URLs', () => {
+      const fetchImpl = jest.fn();
+      expect(() => {
+        new HttpWebhookSender({ url: 'http://localhost:9999/webhook', fetchImpl });
+      }).not.toThrow();
+    });
+
+    it('accepts valid https:// URLs', () => {
+      const fetchImpl = jest.fn();
+      expect(() => {
+        new HttpWebhookSender({ url: 'https://example.com/webhook', fetchImpl });
+      }).not.toThrow();
+    });
+
+    it('throws with error message indicating the URL parsing failure reason', () => {
+      const fetchImpl = jest.fn();
+      expect(() => {
+        new HttpWebhookSender({ url: 'ht!tp://invalid', fetchImpl });
+      }).toThrow(/invalid URL.*ht!tp:\/\/invalid/);
+    });
+
+    it('throws when URL lacks http/https protocol', () => {
+      const fetchImpl = jest.fn();
+      expect(() => {
+        new HttpWebhookSender({ url: 'ftp://example.com/webhook', fetchImpl });
+      }).toThrow(/must start with http:\/\/ or https:\/\//);
     });
   });
 });

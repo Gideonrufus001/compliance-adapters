@@ -11,33 +11,40 @@
     "logger",
     "shared",
     "tracing-types",
-    "backoff",
     "metrics",
     "tracing",
     "sep10-auth",
     "sanctions-oracle",
     "horizon-listener",
-    "examples/full-stack-demo"
+    "examples/full-stack-demo",
+    "examples/sep10-sanctions-gate",
+    "e2e-tests"
   ],
   "engines": {
     "node": ">=20.0.0",
     "npm": ">=10.0.0"
   },
   "scripts": {
-    "build": "npm run build --workspaces --if-present",
+    "build": "tsc -b && npm run build:esm && npm run build --workspace=examples/sep10-sanctions-gate --workspace=e2e-tests",
     "typecheck": "npm run typecheck --workspaces --if-present",
-    "test": "npm run test --workspaces --if-present -- --testPathIgnorePatterns=e2e-tests",
-    "test:cli": "jest --config jest.config.js",
-    "test:coverage": "npm test -- --coverage",
+    "test": "jest",
+    "test:cli": "jest --selectProjects cli",
+    "test:coverage": "jest --coverage",
     "report:coverage": "node scripts/report-coverage.js",
     "test:e2e:start": "docker-compose -f e2e-tests/docker-compose.yml up -d",
     "test:e2e:stop": "docker-compose -f e2e-tests/docker-compose.yml down -v",
     "test:e2e:test-only": "npm run test --workspace=e2e-tests",
     "test:e2e": "npm run test:e2e:start && npm run test:e2e:test-only ; npm run test:e2e:stop",
     "test:e2e:ci": "npm run test:e2e:start && npm run test:e2e:test-only ; docker-compose -f e2e-tests/docker-compose.yml down -v || true",
+    "test:integration:horizon-listener": "npm run test:e2e:start && npm run test:integration:horizon-listener --workspace=e2e-tests ; npm run test:e2e:stop",
+    "test:integration:horizon-listener:ci": "npm run test:e2e:start && npm run test:integration:horizon-listener --workspace=e2e-tests ; docker-compose -f e2e-tests/docker-compose.yml down -v || true",
     "lint": "eslint sep10-auth/src sanctions-oracle/src horizon-listener/src tracing-types/src examples/full-stack-demo/server.js --ext .ts,.js",
     "check:license": "node scripts/check-license-headers.js",
     "check:changelog": "node scripts/check-root-changelog.js",
+    "openapi:validate": "redocly lint sep10-auth/openapi.yaml",
+    "smoke:pack": "node scripts/smoke-pack.js",
+    "check:deps": "depcruise --config .dependency-cruiser.js backoff logger shared tracing-types metrics tracing sep10-auth sanctions-oracle horizon-listener",
+    "test:types": "tsd",
     "format": "prettier --check .",
     "format:check": "prettier --check .",
     "format:write": "prettier --write .",
@@ -45,21 +52,54 @@
     "version": "changeset version",
     "changelog": "changeset status",
     "release": "npm run check:changelog && changeset publish",
-    "apply-package-labels": "node ./scripts/apply-package-labels.js"
+    "apply-package-labels": "node ./scripts/apply-package-labels.js",
+    "prepare": "husky || true",
+    "docs": "typedoc",
+    "api:check": "npm run build && for p in sep10-auth sanctions-oracle horizon-listener; do (cd $p && api-extractor run) || exit 1; done",
+    "api:update": "npm run build && for p in sep10-auth sanctions-oracle horizon-listener; do (cd $p && api-extractor run --local) || exit 1; done",
+    "build:esm": "for p in backoff logger shared tracing-types metrics tracing sep10-auth sanctions-oracle horizon-listener; do node scripts/build-esm-wrappers.js $p || exit 1; done",
+    "build:clean": "tsc -b --clean",
+    "knip": "npx --yes knip@5",
+    "test:workspaces": "npm run test --workspaces --if-present -- --testPathIgnorePatterns=e2e-tests",
+    "clean": "rimraf --glob \"dist\" \"coverage\" \"*.tsbuildinfo\" \"*/dist\" \"*/coverage\" \"*/*.tsbuildinfo\" \"examples/*/dist\" \"examples/*/coverage\" \"examples/*/*.tsbuildinfo\"",
+    "size": "size-limit",
+    "typecheck:examples:packed": "node scripts/typecheck-examples-packed.js"
   },
   "devDependencies": {
     "@changesets/changelog-github": "^0.7.0",
     "@changesets/cli": "^2.31.1",
+    "@microsoft/api-extractor": "^7.60.1",
+    "@size-limit/preset-small-lib": "^11.2.0",
     "@types/jest": "^29.5.12",
     "@types/node": "^20.14.0",
     "@typescript-eslint/eslint-plugin": "^7.18.0",
     "@typescript-eslint/parser": "^7.18.0",
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1",
+    "dependency-cruiser": "^16.3.10",
     "eslint": "^8.57.0",
     "eslint-config-prettier": "^9.1.0",
+    "husky": "^9.1.7",
     "jest": "^29.7.0",
+    "lint-staged": "^15.5.2",
     "prettier": "^3.3.3",
+    "rimraf": "^5.0.10",
+    "size-limit": "^11.2.0",
     "ts-jest": "^29.2.4",
+    "typedoc": "^0.28.20",
+    "tsd": "^0.31.1",
     "typescript": "^5.5.4"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "lint-staged": {
+    "*.{ts,js,json,md,yml,yaml}": [
+      "prettier --write"
+    ],
+    "{sep10-auth,sanctions-oracle,horizon-listener,tracing-types}/src/**/*.ts": [
+      "eslint --fix"
+    ],
+    "examples/full-stack-demo/server.js": [
+      "eslint --fix"
+    ]
+  }
 }

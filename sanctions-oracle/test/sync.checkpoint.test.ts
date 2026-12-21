@@ -8,6 +8,7 @@
 import { Keypair } from '@stellar/stellar-sdk';
 import { syncSanctionsToDenylist, DenylistWriter } from '../src/sync';
 import { InMemoryCheckpointStore, SyncCheckpointStore } from '../src/checkpoint';
+import { InMemoryProviderCache, ProviderCache } from '../src/providerCache';
 import { MockSanctionsProvider, MOCK_FLAGGED_ADDRESSES } from '../src/mockProvider';
 
 const FLAGGED_ADDRESSES = Object.keys(MOCK_FLAGGED_ADDRESSES);
@@ -36,7 +37,7 @@ describe('InMemoryCheckpointStore', () => {
   });
 });
 
-describe('syncSanctionsToDenylist — checkpointing (issue #344)', () => {
+describe('syncSanctionsToDenylist — checkpointing (issue #598)', () => {
   it('marks a clean address complete after its provider check', async () => {
     const provider = new MockSanctionsProvider();
     const writer = makeFakeWriter();
@@ -145,16 +146,17 @@ describe('syncSanctionsToDenylist — checkpointing (issue #344)', () => {
         .mockRejectedValue(new Error('process crashed mid-write')),
     };
 
-    await expect(
-      syncSanctionsToDenylist({
-        provider: new MockSanctionsProvider(),
-        addresses,
-        writer: failingWriter,
-        dryRun: false,
-        checkpoint,
-        resume: true,
-      }),
-    ).rejects.toThrow('process crashed mid-write');
+    const first = await syncSanctionsToDenylist({
+      provider: new MockSanctionsProvider(),
+      addresses,
+      writer: failingWriter,
+      dryRun: false,
+      checkpoint,
+      resume: true,
+    });
+    // Failed writes are reported (never silently dropped) and not checkpointed.
+    expect(first.failed.sort()).toEqual([FLAGGED_ADDRESSES[2], FLAGGED_ADDRESSES[3]].sort());
+    expect(first.failedWithReasons[0].error).toBe('process crashed mid-write');
 
     expect(checkpoint.snapshot().sort()).toEqual(
       [FLAGGED_ADDRESSES[0], FLAGGED_ADDRESSES[1], CLEAN_ADDRESS].sort(),
@@ -201,5 +203,50 @@ describe('syncSanctionsToDenylist — checkpointing (issue #344)', () => {
 
     expect(backing.has(FLAGGED_ADDRESS)).toBe(true);
     expect(backing.has(CLEAN_ADDRESS)).toBe(true);
+  });
+});
+
+describe('InMemoryProviderCache (issue #1062)', () => {
+  it('stores and returns a cached provider result within the TTL', async () => {
+    const cache = new InMemoryProviderCache({ ttlMs: 60_000 });
+    const body = { addresses: [FLAGGED_ADDRESS] };
+
+    await cache.set('mock', { body, etag: '"v1"', lastModified: 'Wed, 21 Oct 2015 07:28:00 GMT' });
+
+    const entry = await cache.get('mock');
+    expect(entry).not.toBeNull();
+    expect(entry!.body).toEqual(body);
+    expect(entry!.etag).toBe('"v1"');
+    expect(entry!.lastModified).toBe('Wed, 21 Oct 2015 07:28:00 GMT');
+  });
+
+  it('returns null for an unknown provider', async () => {
+    const cache = new InMemoryProviderCache({ ttlMs: 60_000 });
+    expect(await cache.get('never-seen')).toBeNull();
+  });
+
+  it('expires entries once the TTL has elapsed', async () => {
+    let now = 1_000;
+    const cache = new InMemoryProviderCache({ ttlMs: 500, now: () => now });
+    await cache.set('mock', { body: { addresses: [FLAGGED_ADDRESS] } });
+
+    now += 499;
+    expect(await cache.get('mock')).not.toBeNull();
+
+    now += 2;
+    expect(await cache.get('mock')).toBeNull();
+  });
+
+  it('supports an async cache store', async () => {
+    const backing = new Map<string, unknown>();
+    const asyncCache: ProviderCache = {
+      get: async (key) => (backing.get(key) as never) ?? null,
+      set: async (key, entry) => {
+        backing.set(key, entry);
+      },
+    };
+
+    await asyncCache.set('mock', { body: { addresses: [] } });
+    expect(await asyncCache.get('mock')).not.toBeNull();
   });
 });

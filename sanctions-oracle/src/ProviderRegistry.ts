@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { SanctionsProvider } from './SanctionsProvider';
+import { SanctionsProvider, CheckResult } from './SanctionsProvider';
+import { type AnyMetricsRegistry, NoopMetricsRegistry } from './metrics';
 
 export type ConflictResolutionPolicy = 'any-flag-wins' | 'majority-vote' | 'priority-override';
 
@@ -24,6 +25,12 @@ export interface ProviderRegistryOptions {
    * Only consulted by the 'majority-vote' policy. Default 'flag' (fail-closed).
    */
   tieBreak?: TieBreak;
+  /**
+   * Optional metrics registry. When supplied, every successful provider check
+   * updates the `provider_last_success_timestamp_seconds` gauge so stale
+   * provider data can be alerted on.
+   */
+  metrics?: AnyMetricsRegistry;
 }
 
 export interface RegisterOptions {
@@ -35,6 +42,7 @@ export interface ProviderCheckOutcome {
   name: string;
   flagged: boolean;
   source: string;
+  score?: number;
 }
 
 export interface ProviderErrorOutcome {
@@ -45,11 +53,33 @@ export interface ProviderErrorOutcome {
 export interface RegistryCheckResult {
   flagged: boolean;
   source: string;
+  /** Highest score reported by the providers that agree with the verdict, if any. */
+  score?: number;
   policy: ConflictResolutionPolicy;
   results: ProviderCheckOutcome[];
   errors: ProviderErrorOutcome[];
 }
 
+/**
+ * Thrown by {@link ProviderRegistry.checkAddressDetailed} when every
+ * registered provider failed to answer.
+ *
+ * @example
+ * ```ts
+ * import { ProviderRegistry, ProviderRegistryAllProvidersFailedError } from 'sanctions-oracle';
+ *
+ * const registry = new ProviderRegistry({ policy: 'any-flag-wins' });
+ * registry.register('broken', { checkAddress: async () => { throw new Error('down'); } });
+ *
+ * try {
+ *   await registry.checkAddress('GABC...');
+ * } catch (err) {
+ *   if (err instanceof ProviderRegistryAllProvidersFailedError) {
+ *     console.error(err.errors); // [{ name: 'broken', error: 'down' }]
+ *   }
+ * }
+ * ```
+ */
 export class ProviderRegistryAllProvidersFailedError extends Error {
   constructor(public readonly errors: ProviderErrorOutcome[]) {
     super(
@@ -64,6 +94,8 @@ interface RegisteredProvider {
   name: string;
   provider: SanctionsProvider;
   priority: number;
+  registrationIndex: number;
+  lastSuccessfulFetchAt?: number;
 }
 
 const DEFAULT_PRIORITY = Number.POSITIVE_INFINITY;
@@ -77,19 +109,53 @@ const DEFAULT_PRIORITY = Number.POSITIVE_INFINITY;
  * `syncSanctionsToDenylist`'s `provider` option).
  *
  * See ../docs/provider-registry-design.md for the full design rationale.
+ *
+ * @example
+ * ```ts
+ * import { ProviderRegistry } from 'sanctions-oracle';
+ *
+ * const registry = new ProviderRegistry({ policy: 'any-flag-wins' });
+ * registry.register('list-a', providerA, { priority: 1 });
+ * registry.register('list-b', providerB, { priority: 2 });
+ *
+ * const result = await registry.checkAddress('GABC...');
+ * console.log(result.flagged, result.source);
+ * ```
  */
 export class ProviderRegistry implements SanctionsProvider {
   private readonly providers = new Map<string, RegisteredProvider>();
   private readonly policy: ConflictResolutionPolicy;
   private readonly onProviderError: ProviderErrorMode;
   private readonly tieBreak: TieBreak;
+  private readonly metrics: AnyMetricsRegistry;
+  private nextRegistrationIndex = 0;
 
+  /**
+   * @example
+   * ```ts
+   * const registry = new ProviderRegistry({
+   *   policy: 'majority-vote',
+   *   onProviderError: 'flag',
+   *   tieBreak: 'clear',
+   * });
+   * ```
+   */
   constructor(options: ProviderRegistryOptions) {
     this.policy = options.policy;
     this.onProviderError = options.onProviderError ?? 'ignore';
     this.tieBreak = options.tieBreak ?? 'flag';
+    this.metrics = options.metrics ?? new NoopMetricsRegistry();
   }
 
+  /**
+   * Registers a provider under a unique name.
+   *
+   * @example
+   * ```ts
+   * registry.register('list-a', providerA, { priority: 1 });
+   * registry.listProviders(); // ['list-a']
+   * ```
+   */
   register(name: string, provider: SanctionsProvider, options: RegisterOptions = {}): void {
     if (this.providers.has(name)) {
       throw new Error(`sanctions-oracle: a provider named "${name}" is already registered`);
@@ -98,22 +164,62 @@ export class ProviderRegistry implements SanctionsProvider {
       name,
       provider,
       priority: options.priority ?? DEFAULT_PRIORITY,
+      registrationIndex: this.nextRegistrationIndex++,
     });
   }
 
+  /**
+   * Removes a previously registered provider. No-op if the name is unknown.
+   *
+   * @example
+   * ```ts
+   * registry.unregister('list-a');
+   * ```
+   */
   unregister(name: string): void {
     this.providers.delete(name);
   }
 
+  /**
+   * Returns the names of all currently registered providers.
+   *
+   * @example
+   * ```ts
+   * registry.register('list-a', providerA);
+   * registry.listProviders(); // ['list-a']
+   * ```
+   */
   listProviders(): string[] {
     return Array.from(this.providers.keys());
   }
 
-  async checkAddress(address: string): Promise<{ flagged: boolean; source: string }> {
-    const result = await this.checkAddressDetailed(address);
-    return { flagged: result.flagged, source: result.source };
+  /**
+   * Unix epoch milliseconds of a provider's last successful check, or
+   * `undefined` if it has never answered successfully.
+   */
+  getLastSuccessfulFetchAt(name: string): number | undefined {
+    return this.providers.get(name)?.lastSuccessfulFetchAt;
   }
 
+  async checkAddress(address: string): Promise<CheckResult> {
+    const result = await this.checkAddressDetailed(address);
+    return {
+      flagged: result.flagged,
+      source: result.source,
+      ...(result.score !== undefined ? { score: result.score } : {}),
+    };
+  }
+
+  /**
+   * Like {@link checkAddress}, but also returns per-provider outcomes and
+   * errors for auditing.
+   *
+   * @example
+   * ```ts
+   * const detail = await registry.checkAddressDetailed('GABC...');
+   * console.log(detail.policy, detail.results, detail.errors);
+   * ```
+   */
   async checkAddressDetailed(address: string): Promise<RegistryCheckResult> {
     if (this.providers.size === 0) {
       throw new Error('sanctions-oracle: ProviderRegistry has no registered providers');
@@ -130,8 +236,16 @@ export class ProviderRegistry implements SanctionsProvider {
           | { entry: RegisteredProvider; error: string }
         > => {
           try {
-            const { flagged, source } = await entry.provider.checkAddress(address);
-            return { entry, outcome: { name: entry.name, flagged, source } };
+            const { flagged, source, score } = await entry.provider.checkAddress(address);
+            return {
+              entry,
+              outcome: {
+                name: entry.name,
+                flagged,
+                source,
+                ...(score !== undefined ? { score } : {}),
+              },
+            };
           } catch (err) {
             return { entry, error: err instanceof Error ? err.message : String(err) };
           }
@@ -144,6 +258,11 @@ export class ProviderRegistry implements SanctionsProvider {
 
     for (const settledEntry of settled) {
       if ('outcome' in settledEntry) {
+        // Record freshness only for a successful fetch; failures never
+        // advance the provider's last-successful timestamp.
+        const now = Date.now();
+        settledEntry.entry.lastSuccessfulFetchAt = now;
+        this.metrics.markProviderSuccess(settledEntry.entry.name, now);
         results.push(settledEntry.outcome);
       } else {
         errors.push({ name: settledEntry.entry.name, error: settledEntry.error });
@@ -165,8 +284,20 @@ export class ProviderRegistry implements SanctionsProvider {
     }
 
     const { flagged, source } = this.resolve(registered, votingResults);
+    // Carry scores through: the highest score among providers agreeing with the verdict.
+    const scores = votingResults
+      .filter((r) => r.flagged === flagged && typeof r.score === 'number')
+      .map((r) => r.score as number);
+    const score = scores.length > 0 ? Math.max(...scores) : undefined;
 
-    return { flagged, source, policy: this.policy, results, errors };
+    return {
+      flagged,
+      source,
+      ...(score !== undefined ? { score } : {}),
+      policy: this.policy,
+      results,
+      errors,
+    };
   }
 
   private resolve(
@@ -223,17 +354,27 @@ export class ProviderRegistry implements SanctionsProvider {
     registered: RegisteredProvider[],
     votingResults: ProviderCheckOutcome[],
   ): { flagged: boolean; source: string } {
-    const priorityByName = new Map(registered.map((entry) => [entry.name, entry.priority]));
-    const ordered = [...votingResults].sort(
-      (a, b) =>
-        (priorityByName.get(a.name) ?? DEFAULT_PRIORITY) -
-        (priorityByName.get(b.name) ?? DEFAULT_PRIORITY),
+    const metadataByName = new Map(
+      registered.map((entry) => [
+        entry.name,
+        { priority: entry.priority, registrationIndex: entry.registrationIndex },
+      ]),
     );
+    const ordered = [...votingResults].sort((a, b) => {
+      const metadataA = metadataByName.get(a.name);
+      const metadataB = metadataByName.get(b.name);
+      if (!metadataA || !metadataB) return 0;
+      if (metadataA.priority < metadataB.priority) return -1;
+      if (metadataA.priority > metadataB.priority) return 1;
+      return metadataA.registrationIndex - metadataB.registrationIndex;
+    });
     const winner = ordered[0];
     return { flagged: winner.flagged, source: formatSources([winner]) };
   }
 }
 
 function formatSources(outcomes: ProviderCheckOutcome[]): string {
-  return outcomes.map((o) => `${o.name}:${o.source}`).join(', ');
+  // Provider source labels are opaque external data. Encode the value so a
+  // comma or colon from a provider cannot be mistaken for our separators.
+  return outcomes.map((o) => `${o.name}:${encodeURIComponent(o.source)}`).join(', ');
 }

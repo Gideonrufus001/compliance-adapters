@@ -1,6 +1,12 @@
 import express from 'express';
+import { randomBytes } from 'crypto';
 import { Keypair, Networks } from '@stellar/stellar-sdk';
-import { generateChallenge, createSep10Middleware, createJwtMiddleware, signJwt } from '../../src';
+import {
+  generateChallenge,
+  createSep10Middleware,
+  resolveHomeDomain,
+  UnknownHomeDomainError,
+} from '../../src';
 
 export interface ExampleAppOptions {
   /**
@@ -11,10 +17,16 @@ export interface ExampleAppOptions {
    */
   serverKeypair?: Keypair;
   homeDomain?: string;
+  /**
+   * Home domains this server serves. A client selects one with the SEP-10
+   * `home_domain` query parameter; unknown values are rejected with 400 and a
+   * missing value falls back to the first entry. Defaults to `[homeDomain]`.
+   */
+  homeDomains?: string[];
   webAuthDomain?: string;
   networkPassphrase?: string;
+  /** HMAC secret for the session JWT returned by `POST /auth`. Defaults to a random demo secret. */
   jwtSecret?: string;
-  jwtIssuer?: string;
 }
 
 export interface ExampleApp {
@@ -32,7 +44,8 @@ export interface ExampleApp {
 export function createApp(options: ExampleAppOptions = {}): ExampleApp {
   const serverKeypair = options.serverKeypair ?? Keypair.random();
   const homeDomain = options.homeDomain ?? 'example.com';
-  const webAuthDomain = options.webAuthDomain ?? homeDomain;
+  const homeDomains = options.homeDomains ?? [homeDomain];
+  const webAuthDomain = options.webAuthDomain ?? homeDomains[0];
   const networkPassphrase = options.networkPassphrase ?? Networks.TESTNET;
   const jwtSecret = options.jwtSecret ?? 'example-only-change-this-secret';
   const jwtIssuer = options.jwtIssuer ?? 'sep10-auth-example';
@@ -41,17 +54,35 @@ export function createApp(options: ExampleAppOptions = {}): ExampleApp {
   app.use(express.json());
 
   // Step 1: client requests a challenge transaction for its address to sign.
-  app.get('/challenge', (req, res) => {
-    const clientAddress = req.query.address;
+  // Served at the SEP-10 standard `GET /auth?account=` and at the legacy
+  // `GET /challenge?address=`; errors name whichever parameter was used.
+  const challengeHandler: express.RequestHandler = (req, res) => {
+    const param = req.path === '/auth' ? 'account' : 'address';
+    const clientAddress = req.query[param];
 
     if (typeof clientAddress !== 'string' || !clientAddress) {
-      res.status(400).json({ error: 'missing required "address" query parameter' });
+      res.status(400).json({ error: `missing required "${param}" query parameter` });
       return;
+    }
+
+    const requestedHomeDomain = req.query.home_domain;
+    let resolvedHomeDomain: string;
+    try {
+      resolvedHomeDomain = resolveHomeDomain(
+        typeof requestedHomeDomain === 'string' ? requestedHomeDomain : undefined,
+        homeDomains,
+      );
+    } catch (error) {
+      if (error instanceof UnknownHomeDomainError) {
+        res.status(400).json({ error: 'unknown "home_domain" query parameter' });
+        return;
+      }
+      throw error;
     }
 
     try {
       const challenge = generateChallenge(clientAddress, serverKeypair, {
-        homeDomain,
+        homeDomain: resolvedHomeDomain,
         webAuthDomain,
         networkPassphrase,
       });
@@ -61,18 +92,20 @@ export function createApp(options: ExampleAppOptions = {}): ExampleApp {
         network_passphrase: challenge.networkPassphrase,
       });
     } catch {
-      res.status(400).json({ error: 'invalid "address" query parameter' });
+      res.status(400).json({ error: `invalid "${param}" query parameter` });
     }
-  });
+  };
+  app.get('/auth', challengeHandler);
+  app.get('/challenge', challengeHandler);
 
-  // Step 2: verify the client's signed challenge once and exchange it for a
-  // short-lived session JWT.
+  // Step 2: the client signs the challenge with its own wallet and sends the signed
+  // XDR back as a bearer token on any protected route.
   app.get(
     '/login',
     createSep10Middleware({
       serverAccountId: serverKeypair.publicKey(),
       networkPassphrase,
-      homeDomains: homeDomain,
+      homeDomains,
       webAuthDomain,
     }),
     (req, res) => {

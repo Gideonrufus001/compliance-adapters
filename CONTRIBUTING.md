@@ -18,7 +18,17 @@ are labeled by complexity so you can pick work that matches your available time 
 Check open issues for the current bounty/reward status under the Drips Wave program before
 starting work, and comment on an issue to claim it so we don't get duplicate PRs.
 
+## Code of Conduct
+
+This project follows the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.md). By
+participating you are expected to uphold it.
+
 ## Getting started
+
+The quickest setup is a GitHub Codespace or VS Code Dev Container: `.devcontainer/devcontainer.json`
+provides Node 20, Docker (for e2e tests) and the Stellar CLI, and runs `npm ci` on create.
+New to the Stellar ecosystem? Check the [Glossary](./docs/glossary.md) for definitions of common
+terms like StrKey, SEP-10, muxed account, ScVal, and network passphrase before diving in.
 
 ```bash
 git clone https://github.com/stellar-compliance-kit/compliance-adapters.git
@@ -34,6 +44,14 @@ package's tests with:
 ```bash
 npm test --workspace=sep10-auth
 ```
+
+`npm test` runs every package suite in a single Jest run via the root `jest.config.js`
+(`projects`), and `npm run test:coverage` produces one combined report in `coverage/`. Shared Jest
+settings live in `jest.base.js`. Run one package from the root with
+`npx jest --selectProjects sep10-auth`.
+
+If you see confusing results from stale build output, run `npm run clean` to remove `dist/`,
+`coverage/` and `*.tsbuildinfo` from the root and every workspace (cross-platform, via `rimraf`).
 
 ## Development workflow
 
@@ -154,11 +172,153 @@ repeating the code.
 - **Document the boundary**: Update this section of CONTRIBUTING.md if you create a new shared
   package, including its purpose and which packages depend on it.
 
+## Adding a sanctions provider
+
+`sanctions-oracle` checks addresses against a pluggable sanctions/watchlist data source. A
+provider is any object implementing the `SanctionsProvider` interface:
+
+```ts
+interface SanctionsProvider {
+  /** Human-readable provider name, used in logs and error messages. */
+  readonly name: string;
+  /** Returns whether `address` is flagged, and where that verdict came from. */
+  checkAddress(address: string): Promise<{ flagged: boolean; source: string; score?: number }>;
+}
+```
+
+- `flagged` — `true` if the address appears on the provider's watchlist.
+- `source` — a short identifier for the data source (e.g. `"ofac-sdn"`), surfaced in logs and
+  sync results so operators can tell which list produced a verdict.
+- `score` — optional confidence/risk score in `[0, 1]`; omit it if the provider has no notion of
+  a score.
+
+### Minimal provider template
+
+Create `sanctions-oracle/src/providers/<name>.ts`:
+
+```ts
+import type { SanctionsProvider } from "../types.js";
+
+export interface ExampleProviderOptions {
+  /** Base URL of the watchlist API. */
+  baseUrl: string;
+  /** Injected for tests; defaults to global fetch. */
+  fetchImpl?: typeof fetch;
+}
+
+export class ExampleProvider implements SanctionsProvider {
+  readonly name = "example";
+
+  constructor(private readonly options: ExampleProviderOptions) {}
+
+  async checkAddress(address: string): Promise<{ flagged: boolean; source: string }> {
+    const fetchImpl = this.options.fetchImpl ?? fetch;
+    const res = await fetchImpl(`${this.options.baseUrl}/check?address=${encodeURIComponent(address)}`);
+    if (!res.ok) {
+      throw new Error(`example provider request failed: ${res.status}`);
+    }
+    const body = (await res.json()) as { listed: boolean };
+    return { flagged: body.listed, source: "example" };
+  }
+}
+```
+
+Keep providers stateless where possible, accept an injectable `fetchImpl` so tests don't hit the
+network, and throw on transport/HTTP errors rather than silently returning `flagged: false` — the
+sync path treats thrown errors as retryable.
+
+### Registering the provider
+
+1. Export the provider from `sanctions-oracle/src/index.ts` alongside the existing exports:
+
+   ```ts
+   export { ExampleProvider } from "./providers/example.js";
+   export type { ExampleProviderOptions } from "./providers/example.js";
+   ```
+
+2. Register it with the `ProviderRegistry` so callers can look it up by name:
+
+   ```ts
+   import { ProviderRegistry, ExampleProvider } from "@compliance-adapters/sanctions-oracle";
+
+   const registry = new ProviderRegistry();
+   registry.register(new ExampleProvider({ baseUrl: "https://example.test" }));
+   ```
+
+3. Add a changeset (`npm run changeset`) — a new provider is a public API addition.
+
+### Testing the provider
+
+Every provider must pass the shared contract test. Add a test file under
+`sanctions-oracle/test/` that calls `assertSanctionsProviderContract` from
+`sanctions-oracle/test/providerContract.ts` with fixture data:
+
+```ts
+import { describe, it } from "node:test";
+import { assertSanctionsProviderContract } from "./providerContract.js";
+import { ExampleProvider } from "../src/providers/example.js";
+import addresses from "./fixtures/addresses.json" with { type: "json" };
+
+describe("ExampleProvider", () => {
+  it("satisfies the SanctionsProvider contract", async () => {
+    await assertSanctionsProviderContract(
+      () =>
+        new ExampleProvider({
+          baseUrl: "https://example.test",
+          // Stub fetch so the contract test stays offline and deterministic.
+          fetchImpl: async (input) => {
+            const address = new URL(String(input)).searchParams.get("address");
+            const listed = addresses.flagged.includes(address);
+            return new Response(JSON.stringify({ listed }), { status: 200 });
+          },
+        }),
+      {
+        flaggedAddress: addresses.flagged[0],
+        cleanAddress: addresses.clean[0],
+      },
+    );
+  });
+});
+```
+
+The contract helper exercises the interface's guarantees (shape of the result, `source` present,
+errors propagated) so you don't need to re-test them per provider. Add provider-specific tests
+(e.g. response parsing, non-2xx handling) alongside it. Fixture addresses live in
+`sanctions-oracle/test/fixtures/addresses.json`; extend that file if you need new cases, and never
+put real personal data in fixtures.
+
 ## Code style
 
 - TypeScript, Node 20+. Formatting is enforced by Prettier/ESLint (`npm run lint`).
 - Prefer small, focused functions and explicit types on exported APIs.
 - Don't vendor `compliance-primitives` contract code here — reference it as a dependency/link.
+
+## Commit message conventions
+
+Use [Conventional Commits](https://www.conventionalcommits.org/):
+
+```
+<type>(<optional scope>): <short imperative summary>
+
+<optional body>
+
+<optional footer, e.g. "Closes #123" or "BREAKING CHANGE: ...">
+```
+
+- **Types:** `feat`, `fix`, `docs`, `chore`, `refactor`, `perf`, `test`, `ci`, `build`, `revert`.
+- **Scope:** the affected package or area, e.g. `horizon-listener`, `sanctions-oracle`, `sep10-auth`, `ci`.
+- Keep the summary under ~72 characters, lowercase, with no trailing period.
+- Mark breaking changes with `!` after the type/scope (e.g. `feat(tracing)!: ...`) or a `BREAKING CHANGE:` footer.
+
+Examples:
+
+```
+feat(horizon-listener): add stream-mode reconnect jitter
+fix(sanctions-oracle): handle empty OFAC response
+docs: document commit message conventions
+```
+
+Maintainers may enforce this with `commitlint` (`@commitlint/config-conventional`) in CI.
 
 ## Branch protection and required status checks
 
@@ -192,3 +352,12 @@ Use the issue templates under **New Issue** — one for bug reports, one for fea
 Please do not open a public issue for suspected security vulnerabilities in the sanctions-oracle
 sync path, SEP-10 verification logic, or webhook handling. See [SECURITY.md](./SECURITY.md) for
 each package's trust model and how to report a vulnerability privately.
+
+## Build & tooling
+
+- `npm run build` runs `tsc -b` over the root `tsconfig.json` project references
+  (ordered, incremental), then generates ESM wrappers via
+  `scripts/build-esm-wrappers.js`. Use `npm run build:clean` to reset.
+- `npm run knip` reports unused files, exports and dependencies (warn-only in CI).
+- Markdown links are checked by lychee (`.lychee.toml`): relative links and
+  anchors on every PR, external links weekly.

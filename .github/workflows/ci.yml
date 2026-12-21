@@ -6,21 +6,30 @@ on:
   pull_request:
     branches: [main]
 
+# Cancel superseded runs on PR branches; never cancel runs on main.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
 jobs:
   test-unit:
     name: Lint & Unit Tests (TypeScript)
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node-version: [20.x, 22.x]
+        node-version: [22.x, 24.x]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ matrix.node-version }}
           cache: 'npm'
+          cache-dependency-path: package-lock.json
 
       - name: Install dependencies
         run: npm ci
@@ -40,11 +49,31 @@ jobs:
       - name: Check Root Changelog
         run: npm run check:changelog
 
+      - name: Knip (unused exports, files & dependencies)
+        # Warn-only for now (issue #846); flip to blocking once findings are triaged.
+        continue-on-error: true
+        run: npm run knip
+      - name: Validate OpenAPI spec
+        # Ensures sep10-auth/openapi.yaml is a valid OpenAPI 3.1 document.
+        run: npm run openapi:validate
+
       - name: Typecheck
         run: npm run typecheck
 
       - name: Build
         run: npm run build
+
+      - name: Bundle size budgets
+        # Fails if any package exceeds its size-limit budget (.size-limit.cjs).
+        run: npm run size
+      - name: Check Package Dependency Graph
+        # Fails if any circular dependency exists between workspace packages
+        # (issue #1057).
+        run: npm run check:deps
+
+      - name: Type Tests
+        # Type-level assertions for key public exports (issue #1058).
+        run: npm run test:types
 
       - name: Unit Tests
         run: npm test -- --coverage
@@ -58,9 +87,21 @@ jobs:
         if: always()
         run: node scripts/report-coverage.js
 
+      - name: Upload coverage to Codecov (per-package flags)
+        if: always() && matrix.node-version == '22.x'
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+        run: |
+          pip install --quiet codecov-cli
+          for f in */coverage/lcov.info examples/*/coverage/lcov.info; do
+            [ -f "$f" ] || continue
+            flag=$(echo "${f%/coverage/lcov.info}" | tr '/' '-')
+            codecovcli upload-process --fail-on-error=false -f "$f" -F "$flag" -n "$flag" || true
+          done
+
       - name: Upload Coverage Artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: code-coverage-report
           path: |
@@ -69,6 +110,67 @@ jobs:
 
       - name: Audit dependencies
         run: npm audit --audit-level=high
+
+  test-cli-cross-platform:
+    name: CLI Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Node.js 22.x
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: CLI Wrapper Integration Tests
+        run: npm run test:cli
+
+  typecheck-examples-packed:
+    name: Typecheck Examples Against Published Types (Node 20)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Node.js 20.x
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20.x
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build packages
+        run: npm run build
+
+      - name: Pack packages and typecheck examples
+        # Installs `npm pack` tarballs into a temp copy of each TS example so
+        # tsc sees the built .d.ts files, not workspace sources.
+        run: npm run typecheck:examples:packed
+
+  helm-lint:
+    name: Lint Helm chart (sanctions-oracle)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+
+      - name: Helm lint
+        run: helm lint charts/sanctions-oracle
 
   test-sdk-compatibility:
     name: SDK Compatibility Tests (Stellar SDK ${{ matrix.stellar-sdk-version }})
@@ -80,13 +182,14 @@ jobs:
         # Test every supported minor release in the current SDK major line.
         stellar-sdk-version: ['16.0.1', '16.1.0', '16.2.0']
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ matrix.node-version }}
           cache: 'npm'
+          cache-dependency-path: package-lock.json
 
       - name: Install dependencies
         run: npm ci
@@ -109,15 +212,16 @@ jobs:
     needs: test-unit
     strategy:
       matrix:
-        node-version: [20.x, 22.x]
+        node-version: [22.x, 24.x]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ matrix.node-version }}
           cache: 'npm'
+          cache-dependency-path: package-lock.json
 
       - name: Install dependencies
         run: npm ci
@@ -139,14 +243,30 @@ jobs:
             --threshold-percent 20 \
             --summary-file benchmark-summary.md
 
+      - name: Run HorizonListener Webhook Throughput Benchmark
+        id: benchmark-listener
+        run: |
+          npm run --silent bench --workspace=horizon-listener | tee listener-benchmark.log
+
+      - name: Evaluate listener benchmark regression threshold
+        id: benchmark-listener-regression
+        run: |
+          node scripts/validate-benchmark.js \
+            --log-file listener-benchmark.log \
+            --baseline-file horizon-listener/bench/listener-throughput-baseline.json \
+            --threshold-percent 20 \
+            --summary-file listener-benchmark-summary.md
+
       - name: Upload benchmark artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: benchmark-${{ matrix.node-version }}
           path: |
             benchmark.log
             benchmark-summary.md
+            listener-benchmark.log
+            listener-benchmark-summary.md
 
       - name: Comment benchmark results to job summary
         if: always()
@@ -164,21 +284,22 @@ jobs:
     needs: [test-unit]
     strategy:
       matrix:
-        node-version: [20.x, 22.x]
+        node-version: [22.x, 24.x]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ matrix.node-version }}
           cache: 'npm'
+          cache-dependency-path: package-lock.json
 
       - name: Install dependencies
         run: npm ci
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Run E2E Tests
         run: npm run test:e2e:ci
@@ -186,5 +307,109 @@ jobs:
           # Pass contract ID if pre-deployed; otherwise tests will use placeholder
           TEST_CONTRACT_ID: ${{ secrets.TEST_CONTRACT_ID }}
 
+  test-integration-horizon-listener:
+    name: Horizon-Listener Integration Test (real Soroban testnet)
+    runs-on: ubuntu-latest
+    needs: [test-unit]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Use Node.js (from .nvmrc)
+        uses: actions/setup-node@v4
+      - name: Use Node.js 20.x
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Run Horizon-Listener integration test
+        run: npm run test:integration:horizon-listener:ci
+        env:
+          # Pass contract ID if pre-deployed; otherwise tests will deploy fresh
+          TEST_CONTRACT_ID: ${{ secrets.TEST_CONTRACT_ID }}
+
+  openapi-lint:
+    name: Validate OpenAPI spec (sep10-auth)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Use Node.js 20.x
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 20.x
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint OpenAPI 3.1 spec
+        # Validates sep10-auth/openapi.yaml (challenge, token and revocation
+        # routes) against the OpenAPI 3.1 specification (issue #1037).
+        run: npm run openapi:validate
+
+  smoke-pack:
+    name: Package Smoke Test (npm pack + import)
+    runs-on: ubuntu-latest
+    needs: test-unit
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Use Node.js 22.x
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.x
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Smoke-test packed tarballs
+        # Packs each published package, installs it into a temp project and
+        # imports it to catch missing files / wrong exports (issue #1045).
+        run: node scripts/smoke-pack.js
+
   # No Rust/Soroban adapter contracts exist in this repo yet. If one is added
   # under a package with a Cargo.toml, add a matching `cargo test` job here.
+
+  docker-build:
+    name: Build Docker image (issue #867)
+    runs-on: ubuntu-latest
+    needs: test-unit
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: compliance-adapters:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-test --help (non-root user)
+        # Verify the entrypoint works and the process runs as a non-root user
+        run: |
+          docker run --rm compliance-adapters:ci --help
+          USER_ID=$(docker run --rm --entrypoint id compliance-adapters:ci -u)
+          if [ "$USER_ID" = "0" ]; then
+            echo "ERROR: container is running as root (uid 0)" >&2
+            exit 1
+          fi
+          echo "Container runs as uid $USER_ID (non-root) ✓"

@@ -1,9 +1,4 @@
-import {
-  DefaultTracer,
-  NoopTracer,
-  type SpanData,
-  type TracingOptions,
-} from '../src/tracing';
+import { DefaultTracer, NoopTracer, type SpanData, type TracingOptions } from '../src/tracing';
 import { syncSanctionsToDenylist, DenylistWriter } from '../src/sync';
 import { MockSanctionsProvider, MOCK_FLAGGED_ADDRESSES } from '../src/mockProvider';
 
@@ -103,9 +98,14 @@ describe('syncSanctionsToDenylist tracing integration', () => {
     const writer = makeFakeWriter();
     const { tracer, spans } = makeTracer();
 
-    await expect(
-      syncSanctionsToDenylist({ provider, addresses: [FLAGGED_ADDRESS], writer, tracer }),
-    ).rejects.toThrow('provider down');
+    // Provider failures are recorded per address rather than aborting the run.
+    const result = await syncSanctionsToDenylist({
+      provider,
+      addresses: [FLAGGED_ADDRESS],
+      writer,
+      tracer,
+    });
+    expect(result.failed).toEqual([FLAGGED_ADDRESS]);
 
     await tracer.shutdown();
 

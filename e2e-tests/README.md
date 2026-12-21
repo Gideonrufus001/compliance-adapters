@@ -4,13 +4,89 @@ This directory contains true end-to-end tests that validate the complete complia
 
 ## What Gets Tested
 
-A single comprehensive test that:
+### 1. Main E2E Test (`integration.test.ts`)
+
+A comprehensive test that:
 1. Deploys `denylist-gate` from compliance-primitives to a local Stellar testnet
 2. Runs `sanctions-oracle` sync (non-dry-run) against a known flagged address
-3. Starts `horizon-listener` monitoring for denylist events
+3. Starts `horizon-listener` monitoring for denylist events (using a **synthetic** event source)
 4. Asserts the event is observed and correctly reported
 
 This proves the three packages actually interoperate end-to-end, beyond isolated unit tests.
+
+### 2. Horizon-Listener Integration Test (`horizon-listener-integration.test.ts`)
+
+An opt-in integration test that:
+1. Deploys `denylist-gate` from compliance-primitives to a local Stellar testnet
+2. Runs `sanctions-oracle` sync (non-dry-run) against a known flagged address
+3. Starts `horizon-listener` with the **real** `RpcEventSource` polling the Soroban RPC
+4. Asserts the `denylist_added` event is observed end-to-end through the actual event pipeline
+
+This proves `RpcEventSource` + `HorizonListener` work with a live Soroban testnet, beyond mocked event sources.
+
+## Local End-to-End Stack (docker-compose)
+
+For a full local run of the compliance adapter flow — Stellar quickstart, Redis, `sep10-auth`, `sanctions-oracle` and `horizon-listener` — use the compose stack at `e2e-tests/docker-compose.yml`. This is the quickest way to exercise all services together against a local Stellar network without manual setup.
+
+### Services
+
+| Service | Role |
+| --- | --- |
+| `quickstart` | Stellar Quickstart (`stellar/quickstart:testing`) — isolated local network + Soroban RPC on port 8000 |
+| `redis` | Shared cache/state used by the services |
+| `sep10-auth` | SEP-10 challenge/verification service |
+| `sanctions-oracle` | Syncs sanctions data and writes to the denylist contract |
+| `horizon-listener` | Polls Soroban RPC for denylist events and reports them |
+
+### Prerequisites
+
+- Docker
+- Docker Compose (v2, i.e. the `docker compose` plugin)
+
+### Configuration
+
+```bash
+cp e2e-tests/.env.example e2e-tests/.env
+# Edit e2e-tests/.env and fill in the required values
+# (contract IDs, keypairs, RPC URL, Redis URL, etc.)
+```
+
+### Bring the Stack Up
+
+```bash
+docker compose -f e2e-tests/docker-compose.yml up --build
+```
+
+Add `-d` to run detached.
+
+### Verify Services Are Healthy
+
+```bash
+# Container status (all services should be "running"/"healthy")
+docker compose -f e2e-tests/docker-compose.yml ps
+
+# Quickstart / Soroban RPC is alive (405 on GET means it's up)
+curl -i http://localhost:8000/soroban/rpc
+
+# Follow logs for a specific service
+docker compose -f e2e-tests/docker-compose.yml logs -f horizon-listener
+```
+
+### Run the E2E Tests Against the Stack
+
+With the stack running, execute the e2e suite (it targets the local quickstart/RPC):
+
+```bash
+npm run test:e2e:test-only
+```
+
+### Tear Down
+
+```bash
+docker compose -f e2e-tests/docker-compose.yml down -v
+```
+
+`-v` also removes volumes so the next run starts from a clean state.
 
 ## Test Infrastructure
 
@@ -37,10 +113,12 @@ e2e-tests/
   tsconfig.json           # TypeScript config for e2e
   package.json            # e2e test dependencies
   test/
-    integration.test.ts   # The main e2e test
+    integration.test.ts             # Main e2e test (synthetic event source for listener)
+    horizon-listener-integration.test.ts  # Opt-in: real RpcEventSource + HorizonListener
     fixtures/
-      contract.wasm       # Prebuilt denylist-gate contract
-      setup.ts            # Helper to deploy contract, fund accounts
+      denylist-gate.wasm            # Prebuilt denylist-gate contract
+      denylist-gate-contract/       # Contract source (for rebuilding)
+      setup.ts                      # Helper to deploy contract, fund accounts
 ```
 
 ### Running Tests
@@ -48,15 +126,29 @@ e2e-tests/
 #### Locally (Recommended for Development)
 
 ```bash
-# Start the testnet container and run tests
+# Start the testnet container and run all e2e tests
 npm run test:e2e
 
-# Run tests without stopping container (for iteration)
+# Run all e2e tests without stopping container (for iteration)
 npm run test:e2e:test-only
 
 # Stop the container when done
 npm run test:e2e:stop
 ```
+
+#### Horizon-Listener Integration Test (Opt-In, Requires Docker)
+
+This test spins up a real Soroban testnet container, deploys a `denylist-gate` contract, triggers a real on-chain denylist event, and verifies that `RpcEventSource` + `HorizonListener` observe it end-to-end. It is separated from the fast unit suite and the existing synthetic e2e test.
+
+```bash
+# Start the testnet container and run the horizon-listener integration test
+npm run test:integration:horizon-listener
+
+# In CI (auto-stops the container on exit)
+npm run test:integration:horizon-listener:ci
+```
+
+The test fails fast with a clear message if Docker is not available, rather than hanging on RPC connection attempts.
 
 #### In CI
 
@@ -186,8 +278,14 @@ npm test
 # Takes ~5s, deterministic (fake timers)
 
 npm run test:e2e
-# Runs only: end-to-end integration test
+# Runs all e2e tests (including the main integration test)
 # Takes ~30s, depends on real ledger latency
+# Should only run when explicitly requested or in a separate CI job
+
+npm run test:integration:horizon-listener
+# Runs the horizon-listener integration test with a real RpcEventSource
+# against a live Soroban testnet. Requires Docker.
+# Takes ~60s, depends on real ledger latency and contract deployment
 # Should only run when explicitly requested or in a separate CI job
 ```
 
@@ -214,6 +312,16 @@ jobs:
       - run: npm ci
       - run: npm install --workspace=e2e-tests
       - run: npm run test:e2e:ci       # Slower, ~30s, but proves interop
+
+  test-integration-horizon-listener:
+    runs-on: ubuntu-latest
+    needs: test-unit              # Run after unit tests pass
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+      - run: npm ci
+      - uses: docker/setup-buildx-action@v3
+      - run: npm run test:integration:horizon-listener:ci  # ~60s, real Soroban testnet
 ```
 
 ## Troubleshooting
