@@ -38,21 +38,61 @@ export interface SemaphoreAcquireOptions {
   signal?: AbortSignal;
 }
 
+/**
+ * Optional observability hooks for a semaphore.
+ *
+ * All callbacks are optional; when omitted the semaphore behaves exactly as
+ * before. Callbacks are invoked synchronously and any error they throw is
+ * swallowed so that a faulty metrics sink can never break acquisition.
+ */
+export interface SemaphoreMetrics {
+  /** Called with the current number of queued waiters whenever it changes. */
+  onQueueDepthChange?: (depth: number) => void;
+  /** Called with the time (ms) a waiter spent queued before being granted. */
+  onWaitTime?: (waitMs: number) => void;
+}
+
+export interface SemaphoreOptions {
+  metrics?: SemaphoreMetrics;
+}
+
 export interface Semaphore {
   acquire(options?: SemaphoreAcquireOptions): Promise<() => void>;
 }
+
+const now = (): number =>
+  typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+
+const safeInvoke = (fn: (() => void) | undefined): void => {
+  if (!fn) {
+    return;
+  }
+  try {
+    fn();
+  } catch {
+    // Metrics hooks must never interfere with semaphore behavior.
+  }
+};
 
 /**
  * Creates a FIFO semaphore for concurrency control.
  *
  * @param limit - Maximum number of concurrent holders, or `Infinity` for no limit.
+ * @param options - Optional observability hooks (see {@link SemaphoreMetrics}).
  * @returns A {@link Semaphore} whose `acquire` resolves to an idempotent release function.
  *
  * @example
  * ```ts
  * import { createSemaphore } from './semaphore';
  *
- * const sem = createSemaphore(2);
+ * const sem = createSemaphore(2, {
+ *   metrics: {
+ *     onQueueDepthChange: (depth) => console.log('queue depth', depth),
+ *     onWaitTime: (ms) => console.log('waited', ms),
+ *   },
+ * });
  * const release = await sem.acquire({ timeoutMs: 1000 });
  * try {
  *   await doWork();
@@ -61,15 +101,22 @@ export interface Semaphore {
  * }
  * ```
  */
-export function createSemaphore(limit: number): Semaphore {
+export function createSemaphore(limit: number, options?: SemaphoreOptions): Semaphore {
   if (limit !== Infinity && (!Number.isFinite(limit) || limit <= 0)) {
     throw new Error('semaphore limit must be a positive number or Infinity');
   }
 
+  const metrics = options?.metrics;
+
   if (limit === Infinity) {
     return {
-      acquire: async (options?: SemaphoreAcquireOptions) => {
-        options?.signal?.throwIfAborted();
+      acquire: async (acquireOptions?: SemaphoreAcquireOptions) => {
+        acquireOptions?.signal?.throwIfAborted();
+        const startedAt = now();
+        // No queueing is possible with an unlimited semaphore, so the wait
+        // time is always ~0 and the depth is always 0.
+        safeInvoke(() => metrics?.onWaitTime?.(Math.max(0, now() - startedAt)));
+        safeInvoke(() => metrics?.onQueueDepthChange?.(0));
         let released = false;
         return () => {
           if (released) {
@@ -87,14 +134,21 @@ export function createSemaphore(limit: number): Semaphore {
     grant: () => void;
     cancel: () => void;
     settled: boolean;
+    enqueuedAt: number;
   }
 
   const queue: Waiter[] = [];
+
+  const reportDepth = (): void => {
+    const depth = queue.length;
+    safeInvoke(() => metrics?.onQueueDepthChange?.(depth));
+  };
 
   const removeWaiter = (waiter: Waiter): void => {
     const index = queue.indexOf(waiter);
     if (index !== -1) {
       queue.splice(index, 1);
+      reportDepth();
     }
   };
 
@@ -105,6 +159,7 @@ export function createSemaphore(limit: number): Semaphore {
         continue;
       }
       waiter.settled = true;
+      reportDepth();
       waiter.grant();
     }
   };
@@ -125,30 +180,35 @@ export function createSemaphore(limit: number): Semaphore {
   };
 
   return {
-    acquire: (options?: SemaphoreAcquireOptions) => {
+    acquire: (acquireOptions?: SemaphoreAcquireOptions) => {
       // Surface an already-aborted signal as a rejected promise, matching the
       // async contract, rather than throwing synchronously.
-      if (options?.signal?.aborted) {
-        return Promise.reject(options.signal.reason ?? new Error('Aborted'));
+      if (acquireOptions?.signal?.aborted) {
+        return Promise.reject(acquireOptions.signal.reason ?? new Error('Aborted'));
       }
+
+      const requestedAt = now();
 
       if (inUse < limit) {
         inUse++;
+        safeInvoke(() => metrics?.onWaitTime?.(Math.max(0, now() - requestedAt)));
         return Promise.resolve(buildRelease());
       }
 
       return new Promise<() => void>((resolve, reject) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
-        const signal = options?.signal;
+        const signal = acquireOptions?.signal;
 
         const waiter: Waiter = {
           settled: false,
+          enqueuedAt: requestedAt,
           grant: () => {
             if (timer !== undefined) {
               clearTimeout(timer);
             }
             signal?.removeEventListener('abort', onAbort);
             inUse++;
+            safeInvoke(() => metrics?.onWaitTime?.(Math.max(0, now() - waiter.enqueuedAt)));
             resolve(buildRelease());
           },
           cancel: () => {
@@ -173,14 +233,15 @@ export function createSemaphore(limit: number): Semaphore {
           fail(signal?.reason ?? new Error('semaphore acquire aborted'));
         };
 
-        if (options?.timeoutMs !== undefined) {
+        if (acquireOptions?.timeoutMs !== undefined) {
           timer = setTimeout(() => {
-            fail(new SemaphoreTimeoutError(options.timeoutMs as number));
-          }, options.timeoutMs);
+            fail(new SemaphoreTimeoutError(acquireOptions.timeoutMs as number));
+          }, acquireOptions.timeoutMs);
         }
 
         signal?.addEventListener('abort', onAbort, { once: true });
         queue.push(waiter);
+        reportDepth();
       });
     },
   };
