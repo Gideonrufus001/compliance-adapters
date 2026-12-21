@@ -798,7 +798,7 @@ describe('verifyChallenge - accountLoader outages (#1191)', () => {
   });
 });
 
-describe('verifyChallenge — memo in VerifyResult (#1212)', () => {
+describe('verifyChallenge — memo in VerifyResult (#1217)', () => {
   const server = Keypair.random();
   const client = Keypair.random();
   const opts = {

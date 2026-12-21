@@ -49,7 +49,7 @@ describe('sep10Plugin (Fastify)', () => {
     expect(res.json()).toEqual({ address: client.publicKey() });
   });
 
-  it('decorates request.stellarMemo for a challenge with a memo (#1212)', async () => {
+  it('decorates request.stellarMemo for a challenge with a memo (#1217)', async () => {
     const app = Fastify();
     await app.register(sep10Plugin, pluginOptions as any);
     app.get('/memo', async (request) => ({ memo: request.stellarMemo }));

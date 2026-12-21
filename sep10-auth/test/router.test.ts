@@ -333,7 +333,7 @@ describe('createSep10Router', () => {
     });
   });
 
-  describe('memo support (#1212)', () => {
+  describe('memo support (#1217)', () => {
     it('issues a token whose subject is G...:memo for a shared account', async () => {
       const { app } = makeApp();
       const client = Keypair.random();

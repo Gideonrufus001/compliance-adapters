@@ -649,7 +649,7 @@ describe('createSep10Middleware - custom token extractor (#772)', () => {
     spy.mockRestore();
   });
 
-  it('sets req.stellarMemo when the challenge includes a memo (#1212)', async () => {
+  it('sets req.stellarMemo when the challenge includes a memo (#1217)', async () => {
     const spy = jest
       .spyOn(verifyModule, 'verifyChallenge')
       .mockResolvedValue({ valid: true, address: 'GCLIENT', memo: '42' });
