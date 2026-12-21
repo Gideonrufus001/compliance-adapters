@@ -6,7 +6,7 @@
 import { Keypair, Networks, Transaction, WebAuth, StellarToml } from '@stellar/stellar-sdk';
 import { type Logger, noopLogger } from '@compliance-adapters/logger';
 import { isValidStellarAddress } from '@compliance-adapters/shared';
-import { assertBareDomain } from './challenge';
+import { assertBareDomain, warnIfDefaultNetworkPassphrase } from './challenge';
 
 /**
  * Thrown by {@link authenticateWithSep10} when any step of the client flow
@@ -301,6 +301,7 @@ export async function authenticateWithSep10(
     }
   }
 
+  warnIfDefaultNetworkPassphrase(options.networkPassphrase, 'authenticateWithSep10', logger);
   const networkPassphrase = options.networkPassphrase ?? Networks.TESTNET;
   const fetchFn = options.fetch ?? globalThis.fetch;
   const timeoutMs = options.timeoutMs ?? 10_000;
@@ -335,20 +336,22 @@ export async function authenticateWithSep10(
   }
 
   // 1. Fetch the challenge.
-  const params = new URLSearchParams({ account, home_domain: homeDomain });
+  const challengeUrl = new URL(options.authEndpoint);
+  challengeUrl.searchParams.set('account', account);
+  challengeUrl.searchParams.set('home_domain', homeDomain);
   if (options.clientDomain) {
-    params.set('client_domain', options.clientDomain);
+    challengeUrl.searchParams.set('client_domain', options.clientDomain);
   }
   if (options.memo) {
-    params.set('memo', options.memo);
+    challengeUrl.searchParams.set('memo', options.memo);
   }
 
-  const challengeUrl = `${options.authEndpoint}?${params.toString()}`;
-  logger.debug('sep10-auth: fetching challenge', { challengeUrl, account });
+  const challengeUrlString = challengeUrl.toString();
+  logger.debug('sep10-auth: fetching challenge', { challengeUrl: challengeUrlString, account });
 
   let getRes: Response;
   try {
-    getRes = await fetchWithTimeout(fetchFn, challengeUrl, undefined, timeoutMs, options.signal);
+    getRes = await fetchFn(challengeUrlString);
   } catch (error) {
     if (error instanceof Sep10ClientError) throw error;
     throw new Sep10ClientError(

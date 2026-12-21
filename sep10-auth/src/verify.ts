@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { Keypair, MuxedAccount, Networks, Operation, Transaction, WebAuth } from '@stellar/stellar-sdk';
-import { assertBareDomain } from './challenge';
+import { MuxedAccount, Networks, Operation, Transaction, WebAuth } from '@stellar/stellar-sdk';
+import { assertBareDomain, warnIfDefaultNetworkPassphrase } from './challenge';
 import { isValidStellarAddress } from '@compliance-adapters/shared';
 
 /**
@@ -349,6 +349,7 @@ export async function verifyChallenge(
     };
   }
 
+  warnIfDefaultNetworkPassphrase(options.networkPassphrase, 'verifyChallenge');
   const networkPassphrase = options.networkPassphrase ?? Networks.TESTNET;
   const clockSkewToleranceSec = options.clockSkewToleranceSec ?? 0;
   if (!Number.isFinite(clockSkewToleranceSec) || clockSkewToleranceSec < 0) {

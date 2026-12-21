@@ -83,6 +83,26 @@ describe('authenticateWithSep10', () => {
       }
     });
 
+    it('builds the challenge URL correctly when authEndpoint already has a query string', async () => {
+      const { url, serverKeypair, close } = await startServer();
+      const client = Keypair.random();
+
+      try {
+        const token = await authenticateWithSep10({
+          authEndpoint: `${url}?foo=bar`,
+          keypair: client,
+          homeDomain: HOME_DOMAIN,
+          serverAccountId: serverKeypair.publicKey(),
+          networkPassphrase: Networks.TESTNET,
+        });
+
+        expect(typeof token).toBe('string');
+        expect(token.split('.')).toHaveLength(3);
+      } finally {
+        await close();
+      }
+    });
+
     it('decodes to a JWT with the correct subject', async () => {
       const { url, serverKeypair, close } = await startServer();
       const client = Keypair.random();

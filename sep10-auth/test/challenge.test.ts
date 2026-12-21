@@ -4,6 +4,7 @@ import {
   InvalidClientAddressError,
   InvalidDomainError,
   InvalidMemoError,
+  InvalidTimeoutError,
   resolveHomeDomain,
   ServerKeypairCannotSignError,
   UnknownHomeDomainError,
@@ -190,6 +191,12 @@ describe('generateChallenge', () => {
     },
   );
 
+  it('rejects a fractional timeoutSec with InvalidTimeoutError', () => {
+    expect(() =>
+      generateChallenge(Keypair.random().publicKey(), Keypair.random(), { timeoutSec: 1.5 }),
+    ).toThrow(InvalidTimeoutError);
+  });
+
   it('rejects a non-bare webAuthDomain', () => {
     expect(() =>
       generateChallenge(Keypair.random().publicKey(), Keypair.random(), {
@@ -212,6 +219,49 @@ describe('generateChallenge', () => {
     expect(() =>
       generateChallenge(Keypair.random().publicKey(), Keypair.random(), {
         memo: '18446744073709551615',
+      }),
+    ).not.toThrow();
+  });
+
+  it('rejects clientDomain without clientSigningKey', () => {
+    expect(() =>
+      generateChallenge(Keypair.random().publicKey(), Keypair.random(), {
+        clientDomain: 'wallet.example.com',
+      } as any),
+    ).toThrow(/clientDomain and clientSigningKey must both be provided together/);
+  });
+
+  it('rejects clientSigningKey without clientDomain', () => {
+    expect(() =>
+      generateChallenge(Keypair.random().publicKey(), Keypair.random(), {
+        clientSigningKey: Keypair.random().publicKey(),
+      } as any),
+    ).toThrow(/clientDomain and clientSigningKey must both be provided together/);
+  });
+
+  it('rejects a non-bare clientDomain', () => {
+    expect(() =>
+      generateChallenge(Keypair.random().publicKey(), Keypair.random(), {
+        clientDomain: 'https://wallet.example.com',
+        clientSigningKey: Keypair.random().publicKey(),
+      }),
+    ).toThrow(InvalidDomainError);
+  });
+
+  it('rejects an invalid clientSigningKey', () => {
+    expect(() =>
+      generateChallenge(Keypair.random().publicKey(), Keypair.random(), {
+        clientDomain: 'wallet.example.com',
+        clientSigningKey: 'not-a-key',
+      }),
+    ).toThrow(/clientSigningKey must be a valid Stellar Ed25519 public key/);
+  });
+
+  it('accepts a valid clientDomain and clientSigningKey pair', () => {
+    expect(() =>
+      generateChallenge(Keypair.random().publicKey(), Keypair.random(), {
+        clientDomain: 'wallet.example.com',
+        clientSigningKey: Keypair.random().publicKey(),
       }),
     ).not.toThrow();
   });
