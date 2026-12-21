@@ -28,7 +28,7 @@ function startServer(overrides: Partial<Parameters<typeof createSep10Router>[0]>
         serverKeypair,
         homeDomain: HOME_DOMAIN,
         networkPassphrase: Networks.TESTNET,
-        jwtSecret: 'test-secret',
+        jwtSecret: 'test-secret-that-is-at-least-32-bytes-long',
         ...overrides,
       }),
     );

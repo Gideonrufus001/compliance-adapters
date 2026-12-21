@@ -463,10 +463,10 @@ is the number of seconds until the window resets.
 When the limit is exceeded the middleware responds with **429** and a JSON body:
 
 ```json
-{ "error": "rate_limit_exceeded", "retryAfter": 15 }
+{ "error": "Too many requests", "code": "rate_limit_exceeded", "details": { "retryAfter": 15 } }
 ```
 
-`retryAfter` is the number of whole seconds until the oldest request in the
+`details.retryAfter` is the number of whole seconds until the oldest request in the
 window falls out (at least `1`). The `Retry-After` header is set to the same
 value.
 

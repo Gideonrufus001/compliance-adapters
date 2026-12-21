@@ -56,10 +56,12 @@ export interface RateLimitStore {
  * window has rolled past we discard the previous bucket and promote current →
  * previous. The effective count is:
  *
- *   prevCount * (elapsed in current bucket / windowMs) + curCount
+ *   prevCount * (1 - elapsedInCurrentBucket / windowMs) + curCount
  *
- * This gives a continuous approximation equivalent to a true sliding window
- * while storing only two integers per key.
+ * That is, the previous bucket is weighted by the fraction of the window that
+ * remains after the current bucket started. This gives a continuous
+ * approximation equivalent to a true sliding window while storing only two
+ * integers per key.
  */
 interface RateLimitEntry {
   /** Start timestamp of the current bucket (ms). */
@@ -68,6 +70,8 @@ interface RateLimitEntry {
   curCount: number;
   /** Request count in the previous bucket. */
   prevCount: number;
+  /** Window length (ms) used for this key. */
+  windowMs: number;
 }
 
 const DEFAULT_WINDOW_MS = 60_000; // 1 minute
@@ -94,6 +98,7 @@ function defaultKeyGenerator(req: import('express').Request): string {
 export class InMemoryRateLimitStore implements RateLimitStore {
   private readonly store = new Map<string, RateLimitEntry>();
   private sweepTimer: ReturnType<typeof setInterval> | undefined;
+  private sweepWindowMs: number | undefined;
   private readonly maxKeys: number | undefined;
 
   constructor(maxKeys?: number) {
@@ -125,8 +130,10 @@ export class InMemoryRateLimitStore implements RateLimitStore {
         const oldest = this.store.keys().next().value;
         if (oldest !== undefined) this.store.delete(oldest);
       }
-      entry = { bucketStart: now, curCount: 0, prevCount: 0 };
+      entry = { bucketStart: now, curCount: 0, prevCount: 0, windowMs };
       this.store.set(key, entry);
+    } else {
+      entry.windowMs = windowMs;
     }
 
     const elapsed = now - entry.bucketStart;
@@ -161,11 +168,23 @@ export class InMemoryRateLimitStore implements RateLimitStore {
   }
 
   private ensureSweepTimer(windowMs: number): void {
-    if (this.sweepTimer) return;
+    if (
+      this.sweepTimer &&
+      this.sweepWindowMs !== undefined &&
+      this.sweepWindowMs <= windowMs
+    ) {
+      return;
+    }
+
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+    }
+
+    this.sweepWindowMs = windowMs;
     this.sweepTimer = setInterval(() => {
       const now = Date.now();
       for (const [key, entry] of this.store) {
-        if (now - entry.bucketStart >= windowMs * 2) {
+        if (now - entry.bucketStart >= entry.windowMs * 2) {
           this.store.delete(key);
         }
       }
@@ -199,7 +218,7 @@ function validatePositiveInteger(value: number, optionName: string): void {
  * and a JSON body:
  *
  * ```json
- * { "error": "rate_limit_exceeded", "retryAfter": <seconds> }
+ * { "error": "Too many requests", "code": "rate_limit_exceeded", "details": { "retryAfter": 15 } }
  * ```
  *
  * Unless `standardHeaders` is `false`, every response also carries the IETF
