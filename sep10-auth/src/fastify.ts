@@ -119,7 +119,13 @@ export const sep10Plugin: FastifyPluginAsync<Sep10FastifyOptions> = fp(
 
         // Map the internal reason to a Sep10ErrorCode
         let code: Sep10ErrorCode;
-        if (result.reason === 'address revoked' || result.reason === 'token revoked') {
+        let status = 401;
+        let message = 'unauthorized';
+        if (result.reason === 'account_load_failed') {
+          code = 'account_load_failed';
+          status = 503;
+          message = 'account lookup unavailable';
+        } else if (result.reason === 'address revoked' || result.reason === 'token revoked') {
           code = 'token_revoked';
         } else if (result.reason === 'bearer token too large') {
           code = 'token_too_large';
@@ -131,10 +137,11 @@ export const sep10Plugin: FastifyPluginAsync<Sep10FastifyOptions> = fp(
           code = 'invalid_token';
         }
 
-        reply
-          .code(401)
-          .header('WWW-Authenticate', result.wwwAuthenticate)
-          .send(makeErrorBody('unauthorized', code, { reason: result.reason }));
+        const response = reply.code(status);
+        if (status === 401) {
+          response.header('WWW-Authenticate', result.wwwAuthenticate);
+        }
+        response.send(makeErrorBody(message, code, { reason: result.reason }));
         return;
       }
 

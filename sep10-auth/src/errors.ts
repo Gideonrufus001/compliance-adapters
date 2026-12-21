@@ -13,6 +13,7 @@
  * | `token_too_large`          | 401  | middleware      | Bearer token exceeds the configured `maxTokenLength`       |
  * | `invalid_token`            | 401  | middleware      | Token failed SEP-10 challenge verification                 |
  * | `token_revoked`            | 401  | middleware      | Token or address has been explicitly revoked               |
+ * | `account_load_failed`      | 503  | middleware/router | Account loader could not fetch the client account           |
  * | `rate_limit_exceeded`      | 429  | rate-limiter    | Client has sent too many requests in the current window    |
  * | `missing_account`          | 400  | router GET      | Required `account` query parameter absent                  |
  * | `invalid_account`          | 400  | router GET      | `account` is not a valid Stellar G-address                 |
@@ -24,6 +25,7 @@
  * | `missing_transaction`      | 400  | router POST     | Required `transaction` body parameter absent               |
  * | `transaction_too_large`    | 400  | router POST     | `transaction` XDR exceeds the configured max length        |
  * | `invalid_transaction`      | 400  | router POST     | Challenge XDR failed SEP-10 verification                   |
+ * | `account_load_failed`      | 503  | router POST     | Account loader could not fetch the client account           |
  *
  * @example
  * ```ts
@@ -51,6 +53,7 @@ export type Sep10ErrorCode =
   | 'token_too_large'
   | 'invalid_token'
   | 'token_revoked'
+  | 'account_load_failed'
   // rate-limiter
   | 'rate_limit_exceeded'
   // router — GET /auth

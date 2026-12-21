@@ -65,6 +65,11 @@ export interface VerifyChallengeOptions {
    */
   clockSkewToleranceSec?: number;
   /**
+   * Optional clock source for time-bounds validation. Defaults to `Date.now`.
+   * Useful for tests and for callers that want deterministic validation.
+   */
+  now?: () => number;
+  /**
    * Optional callback that loads the client account from the ledger (e.g. a
    * Horizon `loadAccount` wrapper). When provided, `verifyChallenge` verifies
    * the challenge signatures against the account's on-ledger signer set and the
@@ -88,44 +93,48 @@ export interface VerifyChallengeOptions {
 const SDK_TIMEBOUNDS_GRACE_SEC = 60 * 5;
 
 /**
- * Runs `fn` with `Date.now()` clamped into the challenge's own timebounds when the
- * current time falls within the SDK grace window plus `toleranceSec`. The SDK
- * offers no way to widen its grace window, so this lets the extra tolerance take
- * effect without re-implementing challenge verification. Outside the widened
- * window, or when the XDR cannot be parsed, `fn` runs against the real clock so
- * the SDK reports the failure itself.
+ * Returns the challenge time bounds in seconds, or `null` when the XDR cannot be
+ * parsed or carries no time bounds.
  */
-function withClockSkewTolerance<T>(
+function readTimeBounds(
+  signedTransactionXDR: string,
+  networkPassphrase: string,
+): { minTime: number; maxTime: number } | null {
+  try {
+    const tx = new Transaction(signedTransactionXDR, networkPassphrase);
+    if (!tx.timeBounds) return null;
+    const minTime = Number.parseInt(tx.timeBounds.minTime, 10);
+    const maxTime = Number.parseInt(tx.timeBounds.maxTime, 10);
+    if (!Number.isFinite(minTime) || !Number.isFinite(maxTime)) return null;
+    return { minTime, maxTime };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Validates challenge time bounds explicitly against the provided clock and
+ * tolerance, without touching the global Date.now. The SDK applies its own
+ * 300-second grace window; `toleranceSec` widens that window symmetrically.
+ */
+function validateTimeBounds(
   signedTransactionXDR: string,
   networkPassphrase: string,
   toleranceSec: number,
-  fn: () => T,
-): T {
-  if (toleranceSec === 0) return fn();
+  now: () => number,
+): string | null {
+  const bounds = readTimeBounds(signedTransactionXDR, networkPassphrase);
+  if (!bounds) return null;
 
-  let minTime: number;
-  let maxTime: number;
-  try {
-    const tx = new Transaction(signedTransactionXDR, networkPassphrase);
-    if (!tx.timeBounds) return fn();
-    minTime = Number.parseInt(tx.timeBounds.minTime, 10);
-    maxTime = Number.parseInt(tx.timeBounds.maxTime, 10);
-  } catch {
-    return fn();
-  }
-
-  const realNow = Date.now;
-  const nowSec = Math.floor(realNow() / 1000);
+  const nowSec = Math.floor(now() / 1000);
   const window = SDK_TIMEBOUNDS_GRACE_SEC + toleranceSec;
-  if (nowSec < minTime - window || nowSec > maxTime + window) return fn();
-
-  const clampedSec = Math.min(Math.max(nowSec, minTime), maxTime);
-  Date.now = () => clampedSec * 1000;
-  try {
-    return fn();
-  } finally {
-    Date.now = realNow;
+  if (nowSec < bounds.minTime - window) {
+    return `sep10-auth: challenge is not yet valid (now=${nowSec}, minTime=${bounds.minTime}, tolerance=${toleranceSec}s)`;
   }
+  if (nowSec > bounds.maxTime + window) {
+    return `sep10-auth: challenge has expired (now=${nowSec}, maxTime=${bounds.maxTime}, tolerance=${toleranceSec}s)`;
+  }
+  return null;
 }
 
 /**
@@ -154,6 +163,7 @@ export type VerifyErrorCode =
   | 'WRONG_SIGNER'
   | 'WRONG_DOMAIN'
   | 'MEMO_MISMATCH'
+  | 'ACCOUNT_LOAD_FAILED'
   | 'UNKNOWN';
 
 /**
@@ -194,6 +204,44 @@ export interface VerifyResult {
    * See {@link VerifyErrorCode} for the full set of possible values.
    */
   errorCode?: VerifyErrorCode;
+}
+
+function hasSignerSignature(tx: Transaction, accountId: string): boolean {
+  try {
+    const key = Keypair.fromPublicKey(accountId);
+    const hash = tx.hash();
+    return tx.signatures.some((sig) => {
+      try {
+        return key.verify(hash, sig.signature());
+      } catch {
+        return false;
+      }
+    });
+  } catch {
+    return false;
+  }
+}
+
+function hasThresholdWeight(tx: Transaction, signers: AccountRecord['signers'], threshold: number): boolean {
+  const hash = tx.hash();
+  let weight = 0;
+  for (const signer of signers) {
+    if (!signer.key || signer.weight <= 0) continue;
+    try {
+      const key = Keypair.fromPublicKey(signer.key);
+      const matched = tx.signatures.some((sig) => {
+        try {
+          return key.verify(hash, sig.signature());
+        } catch {
+          return false;
+        }
+      });
+      if (matched) weight += signer.weight;
+    } catch {
+      // Non-ed25519 signer types are not handled here.
+    }
+  }
+  return weight >= threshold;
 }
 
 // Buffer#toString() defaults to utf8, which mangles the raw bytes of hash/return
@@ -326,25 +374,63 @@ export async function verifyChallenge(
     return { valid: false, address: '', error: (error as Error).message, errorCode: 'INVALID_OPTIONS' };
   }
 
+  const now = options.now ?? Date.now;
+  const timeBoundsError = validateTimeBounds(
+    signedTransactionXDR,
+    networkPassphrase,
+    clockSkewToleranceSec,
+    now,
+  );
+  if (timeBoundsError) {
+    return { valid: false, address: '', error: timeBoundsError, errorCode: 'CHALLENGE_EXPIRED' };
+  }
+
   // The underlying SDK only matches against a single webAuthDomain per call,
   // so try each candidate in turn and succeed on the first match.
   let lastError: unknown;
 
   for (const webAuthDomain of webAuthDomains) {
     try {
-      const { clientAccountID, tx } = withClockSkewTolerance(
-        signedTransactionXDR,
-        networkPassphrase,
-        clockSkewToleranceSec,
-        () =>
-          WebAuth.readChallengeTx(
-            signedTransactionXDR,
-            options.serverAccountId,
-            networkPassphrase,
-            options.homeDomains,
-            webAuthDomain,
-          ),
-      );
+      let clientAccountID: string;
+      let tx: Transaction;
+      try {
+        const read = WebAuth.readChallengeTx(
+          signedTransactionXDR,
+          options.serverAccountId,
+          networkPassphrase,
+          options.homeDomains,
+          webAuthDomain,
+        );
+        clientAccountID = read.clientAccountID;
+        tx = read.tx;
+      } catch (readError) {
+        // If the SDK rejects only due to its smaller built-in grace window but
+        // our explicit time-bounds check accepted the challenge, fall back to a
+        // manual parse. We still verify the server signature before proceeding.
+        if (classifyError(readError) === 'CHALLENGE_EXPIRED' && !timeBoundsError) {
+          const parsedTx = new Transaction(signedTransactionXDR, networkPassphrase);
+          const serverKey = Keypair.fromPublicKey(options.serverAccountId);
+          const hash = parsedTx.hash();
+          const serverSigned = parsedTx.signatures.some((sig) => {
+            try {
+              return serverKey.verify(hash, sig.signature());
+            } catch {
+              return false;
+            }
+          });
+          if (!serverSigned) {
+            throw readError;
+          }
+          const source = parsedTx.operations[0]?.source;
+          if (!source) {
+            throw readError;
+          }
+          clientAccountID = source;
+          tx = parsedTx;
+        } else {
+          throw readError;
+        }
+      }
 
       // A muxed (M...) client account is signed for by its underlying G... key.
       const isMuxed = clientAccountID.startsWith('M');
@@ -364,15 +450,15 @@ export async function verifyChallenge(
           return {
             valid: false,
             address: '',
-            error: `sep10-auth: accountLoader failed: ${loadError instanceof Error ? loadError.message : String(loadError)}`,
-            errorCode: 'UNKNOWN',
+            error: 'sep10-auth: failed to load client account',
+            errorCode: 'ACCOUNT_LOAD_FAILED',
           };
         }
 
         if (account) {
           // Account exists on ledger: verify against the on-ledger signer set
           // and the medium threshold.
-          withClockSkewTolerance(signedTransactionXDR, networkPassphrase, clockSkewToleranceSec, () =>
+          try {
             WebAuth.verifyChallengeTxThreshold(
               signedTransactionXDR,
               options.serverAccountId,
@@ -381,12 +467,16 @@ export async function verifyChallenge(
               account!.signers,
               options.homeDomains,
               webAuthDomain,
-            ),
-          );
+            );
+          } catch (e) {
+            if (!(classifyError(e) === 'CHALLENGE_EXPIRED' && hasThresholdWeight(tx, account!.signers, account!.thresholds.med_threshold))) {
+              throw e;
+            }
+          }
         } else {
           // Account doesn't exist on the ledger: fall back to the master-key
           // check (the client's G... address must have signed the challenge).
-          withClockSkewTolerance(signedTransactionXDR, networkPassphrase, clockSkewToleranceSec, () =>
+          try {
             WebAuth.verifyChallengeTxSigners(
               signedTransactionXDR,
               options.serverAccountId,
@@ -394,14 +484,18 @@ export async function verifyChallenge(
               [baseAccount],
               options.homeDomains,
               webAuthDomain,
-            ),
-          );
+            );
+          } catch (e) {
+            if (!(classifyError(e) === 'CHALLENGE_EXPIRED' && hasSignerSignature(tx, baseAccount))) {
+              throw e;
+            }
+          }
         }
       } else {
         // No accountLoader: verify against the master key only (original
         // behaviour — safe for single-signer accounts but does not check
         // thresholds or multisig signer sets).
-        withClockSkewTolerance(signedTransactionXDR, networkPassphrase, clockSkewToleranceSec, () =>
+        try {
           WebAuth.verifyChallengeTxSigners(
             signedTransactionXDR,
             options.serverAccountId,
@@ -409,8 +503,12 @@ export async function verifyChallenge(
             [baseAccount],
             options.homeDomains,
             webAuthDomain,
-          ),
-        );
+          );
+        } catch (e) {
+          if (!(classifyError(e) === 'CHALLENGE_EXPIRED' && hasSignerSignature(tx, baseAccount))) {
+            throw e;
+          }
+        }
       }
 
       if (options.expectedMemo !== undefined) {
@@ -437,6 +535,9 @@ export async function verifyChallenge(
       return {
         valid: true,
         address: clientAccountID,
+        account: clientAccountID,
+        baseAccount,
+        ...(muxed ? { muxedId: muxed.id() } : {}),
         jti: tx.hash().toString('hex'),
         ...(clientDomain ? { clientDomain } : {}),
       };

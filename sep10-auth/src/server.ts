@@ -8,8 +8,8 @@ import {
   introspectToken,
   isAuthorizedIntrospectionCaller,
   createMemoryRevocationStore,
-  type RevocationStore,
-} from './token';
+  type TokenRevocationStore,
+} from './jwt';
 
 export interface IntrospectionRouterOptions {
   /** HMAC secret the SEP-10 tokens were signed with. */
@@ -20,7 +20,7 @@ export interface IntrospectionRouterOptions {
    */
   introspectionSecret: string;
   /** Revocation lookup; defaults to an in-memory store. */
-  revocationStore?: RevocationStore;
+  revocationStore?: TokenRevocationStore;
 }
 
 /**

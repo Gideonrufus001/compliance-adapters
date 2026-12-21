@@ -51,6 +51,8 @@ export class Sep10ClientError extends Error {
  * | `INVALID_SERVER_SIGNATURE` | The challenge transaction is not signed by the server, or the home/web-auth domain does not match. |
  * | `ACCOUNT_MISMATCH` | The challenge was built for a different account than the one requested. |
  * | `TOKEN_EXCHANGE_FAILED` | The `POST /auth` request returned a non-200 status. |
+ * | `CLIENT_DOMAIN_SIGNER_REQUIRED` | `clientDomain` was provided without a `signClientDomain` callback. |
+ * | `TIMEOUT` | A challenge or token exchange request exceeded the configured timeout. |
  *
  * @example
  * ```ts
@@ -70,7 +72,9 @@ export type Sep10ClientErrorCode =
   | 'NETWORK_MISMATCH'
   | 'INVALID_SERVER_SIGNATURE'
   | 'ACCOUNT_MISMATCH'
-  | 'TOKEN_EXCHANGE_FAILED';
+  | 'TOKEN_EXCHANGE_FAILED'
+  | 'CLIENT_DOMAIN_SIGNER_REQUIRED'
+  | 'TIMEOUT';
 
 /**
  * Options accepted by {@link authenticateWithSep10}.
@@ -110,9 +114,17 @@ export interface AuthenticateWithSep10Options {
    * The wallet's client domain, for the SEP-10 client domain flow where a
    * wallet's client-domain server co-signs the challenge. When set, the
    * challenge is requested with `client_domain=<clientDomain>` and the
-   * keypair co-signs as the client domain signer.
+   * signed challenge is also co-signed by the client domain key via
+   * {@link AuthenticateWithSep10Options.signClientDomain}.
    */
   clientDomain?: string;
+  /**
+   * Co-signs the challenge transaction with the client domain's `SIGNING_KEY`.
+   * Required when {@link AuthenticateWithSep10Options.clientDomain} is set.
+   * Receives the challenge transaction XDR and the active network passphrase,
+   * and must return the signed transaction XDR.
+   */
+  signClientDomain?: (transactionXdr: string, networkPassphrase: string) => Promise<string> | string;
   /**
    * The server's public key (G...). Used to validate the server's signature
    * on the challenge transaction before the client signs it. If omitted,
@@ -141,6 +153,15 @@ export interface AuthenticateWithSep10Options {
    * when you need to customise headers, timeouts, etc.
    */
   fetch?: typeof globalThis.fetch;
+  /**
+   * Request timeout in milliseconds for each HTTP request.
+   * @default 10000
+   */
+  timeoutMs?: number;
+  /**
+   * Abort signal to cancel the authentication flow.
+   */
+  signal?: AbortSignal;
   /** Injectable logger (`debug` / `info` / `warn` / `error`). */
   logger?: Logger;
 }
@@ -186,7 +207,7 @@ export interface AuthenticateWithSep10Options {
  *
  * @example Client-domain flow with a custom fetch and logger
  * ```ts
- * import { Keypair, Networks } from '@stellar/stellar-sdk';
+ * import { Keypair, Networks, Transaction } from '@stellar/stellar-sdk';
  * import { authenticateWithSep10 } from 'sep10-auth';
  *
  * const token = await authenticateWithSep10({
@@ -194,6 +215,10 @@ export interface AuthenticateWithSep10Options {
  *   keypair: Keypair.fromSecret(process.env.CLIENT_SECRET!),
  *   homeDomain: 'anchor.example.com',
  *   clientDomain: 'wallet.example.com',
+ *   signClientDomain: async (transactionXdr, networkPassphrase) => {
+ *     // Sign with the client domain key on your backend.
+ *     return transactionXdr;
+ *   },
  *   serverAccountId: 'G...SERVER_SIGNING_KEY',
  *   networkPassphrase: Networks.PUBLIC,
  *   fetch: myInstrumentedFetch,
@@ -204,6 +229,51 @@ export interface AuthenticateWithSep10Options {
  * @throws {@link Sep10ClientError} on any failure, with a stable `code` field
  *   identifying the failure category.
  */
+async function fetchWithTimeout(
+  fetchFn: typeof globalThis.fetch,
+  input: string,
+  init: RequestInit | undefined,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+): Promise<Response> {
+  if ((timeoutMs <= 0 || !Number.isFinite(timeoutMs)) && !signal) {
+    return fetchFn(input, init);
+  }
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer =
+    timeoutMs > 0 && Number.isFinite(timeoutMs)
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : undefined;
+  const onAbort = () => {
+    controller.abort(signal?.reason);
+  };
+
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+
+  try {
+    return await fetchFn(input, { ...(init ?? {}), signal: controller.signal });
+  } catch (error) {
+    if (timedOut) {
+      throw new Sep10ClientError(`Request timed out after ${timeoutMs}ms`, 'TIMEOUT');
+    }
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
 export async function authenticateWithSep10(
   options: AuthenticateWithSep10Options,
 ): Promise<string> {
@@ -223,11 +293,18 @@ export async function authenticateWithSep10(
 
   if (options.clientDomain) {
     assertBareDomain('clientDomain', options.clientDomain);
+    if (!options.signClientDomain) {
+      throw new Sep10ClientError(
+        'signClientDomain is required when clientDomain is set',
+        'CLIENT_DOMAIN_SIGNER_REQUIRED',
+      );
+    }
   }
 
   warnIfDefaultNetworkPassphrase(options.networkPassphrase, 'authenticateWithSep10', logger);
   const networkPassphrase = options.networkPassphrase ?? Networks.TESTNET;
   const fetchFn = options.fetch ?? globalThis.fetch;
+  const timeoutMs = options.timeoutMs ?? 10_000;
   const account = options.keypair.publicKey();
 
   // Resolve the server's signing key, either from the option or stellar.toml.
@@ -276,6 +353,7 @@ export async function authenticateWithSep10(
   try {
     getRes = await fetchFn(challengeUrlString);
   } catch (error) {
+    if (error instanceof Sep10ClientError) throw error;
     throw new Sep10ClientError(
       `Challenge request failed: ${error instanceof Error ? error.message : String(error)}`,
       'CHALLENGE_REQUEST_FAILED',
@@ -289,7 +367,30 @@ export async function authenticateWithSep10(
     );
   }
 
-  const challenge = (await getRes.json()) as { transaction: string; network_passphrase: string };
+  let challengeBody: unknown;
+  try {
+    challengeBody = await getRes.json();
+  } catch (error) {
+    throw new Sep10ClientError(
+      `Challenge response was not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+      'CHALLENGE_REQUEST_FAILED',
+    );
+  }
+
+  if (
+    !challengeBody ||
+    typeof challengeBody !== 'object' ||
+    typeof (challengeBody as { transaction?: unknown }).transaction !== 'string' ||
+    (challengeBody as { transaction: string }).transaction.length === 0 ||
+    typeof (challengeBody as { network_passphrase?: unknown }).network_passphrase !== 'string'
+  ) {
+    throw new Sep10ClientError(
+      'Challenge response is missing required string fields: transaction, network_passphrase',
+      'CHALLENGE_REQUEST_FAILED',
+    );
+  }
+
+  const challenge = challengeBody as { transaction: string; network_passphrase: string };
 
   // 2. Validate the network passphrase.
   if (challenge.network_passphrase !== networkPassphrase) {
@@ -328,18 +429,29 @@ export async function authenticateWithSep10(
   // 4. Sign the challenge.
   const tx = new Transaction(challenge.transaction, networkPassphrase);
   tx.sign(options.keypair);
-  const signedXDR = tx.toXDR();
+  let signedXDR = tx.toXDR();
+
+  if (options.clientDomain && options.signClientDomain) {
+    signedXDR = await options.signClientDomain(signedXDR, networkPassphrase);
+  }
 
   // 5. Exchange the signed challenge for a JWT.
   logger.debug('sep10-auth: submitting signed challenge');
   let postRes: Response;
   try {
-    postRes = await fetchFn(options.authEndpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ transaction: signedXDR }),
-    });
+    postRes = await fetchWithTimeout(
+      fetchFn,
+      options.authEndpoint,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transaction: signedXDR }),
+      },
+      timeoutMs,
+      options.signal,
+    );
   } catch (error) {
+    if (error instanceof Sep10ClientError) throw error;
     throw new Sep10ClientError(
       `Token exchange failed: ${error instanceof Error ? error.message : String(error)}`,
       'TOKEN_EXCHANGE_FAILED',
@@ -354,7 +466,29 @@ export async function authenticateWithSep10(
     );
   }
 
-  const result = (await postRes.json()) as { token: string };
+  let resultBody: unknown;
+  try {
+    resultBody = await postRes.json();
+  } catch (error) {
+    throw new Sep10ClientError(
+      `Token response was not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+      'TOKEN_EXCHANGE_FAILED',
+    );
+  }
+
+  if (
+    !resultBody ||
+    typeof resultBody !== 'object' ||
+    typeof (resultBody as { token?: unknown }).token !== 'string' ||
+    (resultBody as { token: string }).token.length === 0
+  ) {
+    throw new Sep10ClientError(
+      'Token response is missing required string field: token',
+      'TOKEN_EXCHANGE_FAILED',
+    );
+  }
+
+  const result = resultBody as { token: string };
   logger.info('sep10-auth: authentication successful', { account });
   return result.token;
 }

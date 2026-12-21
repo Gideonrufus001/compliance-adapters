@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { Keypair, StellarToml } from '@stellar/stellar-sdk';
 import {
   createCachedClientSigningKeyResolver,
   createClientDomainTomlResolver,
@@ -56,6 +57,24 @@ describe('client_domain signing key TTL cache (#993)', () => {
     expect(loader).toHaveBeenCalledTimes(2);
   });
 
+  it('dedupes concurrent lookups for the same domain', async () => {
+    let resolve!: (value: string) => void;
+    const loader = jest.fn(
+      () =>
+        new Promise<string>((res) => {
+          resolve = res;
+        }),
+    );
+    const cached = createCachedClientSigningKeyResolver(loader);
+
+    const pending = Promise.all([cached('wallet.example'), cached('wallet.example'), cached('wallet.example')]);
+    expect(loader).toHaveBeenCalledTimes(1);
+
+    resolve('GABC');
+    await expect(pending).resolves.toEqual(['GABC', 'GABC', 'GABC']);
+    expect(cached.getStats()).toEqual({ hits: 0, misses: 1, size: 1 });
+  });
+
   it('validates options', () => {
     const loader = jest.fn();
     expect(() => createCachedClientSigningKeyResolver(loader, { ttlMs: -1 })).toThrow(/ttlMs/);
@@ -64,5 +83,36 @@ describe('client_domain signing key TTL cache (#993)', () => {
 
   it('provides a stellar.toml resolver helper', () => {
     expect(typeof createClientDomainTomlResolver()).toBe('function');
+  });
+});
+
+describe('createClientDomainTomlResolver (#1206)', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('passes timeoutMs to StellarToml.Resolver.resolve and validates the SIGNING_KEY', async () => {
+    const key = Keypair.random().publicKey();
+    const resolveSpy = jest
+      .spyOn(StellarToml.Resolver, 'resolve')
+      .mockResolvedValue({ SIGNING_KEY: key } as any);
+
+    const resolver = createClientDomainTomlResolver({ timeoutMs: 2500 });
+    await expect(resolver('wallet.example')).resolves.toBe(key);
+    expect(resolveSpy).toHaveBeenCalledWith('wallet.example', { timeout: 2500 });
+  });
+
+  it('rejects an invalid SIGNING_KEY', async () => {
+    jest.spyOn(StellarToml.Resolver, 'resolve').mockResolvedValue({
+      SIGNING_KEY: 'not-a-stellar-key',
+    } as any);
+
+    const resolver = createClientDomainTomlResolver();
+    await expect(resolver('wallet.example')).rejects.toThrow(/invalid SIGNING_KEY/);
+  });
+
+  it('rejects a non-positive timeoutMs', () => {
+    expect(() => createClientDomainTomlResolver({ timeoutMs: 0 })).toThrow(/timeoutMs/);
+    expect(() => createClientDomainTomlResolver({ timeoutMs: -1 })).toThrow(/timeoutMs/);
   });
 });

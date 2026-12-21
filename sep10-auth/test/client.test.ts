@@ -8,7 +8,7 @@
 import express from 'express';
 import http from 'http';
 import { AddressInfo } from 'net';
-import { Keypair, Networks } from '@stellar/stellar-sdk';
+import { Keypair, Networks, Transaction } from '@stellar/stellar-sdk';
 import { createSep10Router } from '../src/router';
 import { authenticateWithSep10, Sep10ClientError } from '../src/client';
 
@@ -28,7 +28,7 @@ function startServer(overrides: Partial<Parameters<typeof createSep10Router>[0]>
         serverKeypair,
         homeDomain: HOME_DOMAIN,
         networkPassphrase: Networks.TESTNET,
-        jwtSecret: 'test-secret',
+        jwtSecret: 'test-secret-that-is-at-least-32-bytes-long',
         ...overrides,
       }),
     );
@@ -305,6 +305,178 @@ describe('authenticateWithSep10', () => {
       } finally {
         await close();
       }
+    });
+
+    it('throws Sep10ClientError when challenge response is not valid JSON', async () => {
+      const client = Keypair.random();
+      const fetchFn = jest.fn().mockResolvedValue({
+        ok: true,
+        json: async () => {
+          throw new SyntaxError('Unexpected token <');
+        },
+      } as unknown as Response);
+
+      await expect(
+        authenticateWithSep10({
+          authEndpoint: 'https://anchor.example.com/auth',
+          keypair: client,
+          homeDomain: HOME_DOMAIN,
+          serverAccountId: Keypair.random().publicKey(),
+          fetch: fetchFn as unknown as typeof fetch,
+        }),
+      ).rejects.toMatchObject({
+        code: 'CHALLENGE_REQUEST_FAILED',
+        name: 'Sep10ClientError',
+      });
+    });
+
+    it('throws Sep10ClientError when token response is missing token', async () => {
+      const { url, serverKeypair, close } = await startServer();
+      const client = Keypair.random();
+      const realFetch = globalThis.fetch;
+
+      try {
+        const fetchFn = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const res = await realFetch(input, init);
+          if (init?.method === 'POST') {
+            return {
+              ok: true,
+              json: async () => ({ not_token: 'oops' }),
+            } as unknown as Response;
+          }
+          return res;
+        });
+
+        await expect(
+          authenticateWithSep10({
+            authEndpoint: url,
+            keypair: client,
+            homeDomain: HOME_DOMAIN,
+            serverAccountId: serverKeypair.publicKey(),
+            networkPassphrase: Networks.TESTNET,
+            fetch: fetchFn as unknown as typeof fetch,
+          }),
+        ).rejects.toMatchObject({
+          code: 'TOKEN_EXCHANGE_FAILED',
+          name: 'Sep10ClientError',
+          message: 'Token response is missing required string field: token',
+        });
+      } finally {
+        await close();
+      }
+    });
+
+    it('throws Sep10ClientError with TIMEOUT when a request times out', async () => {
+      const client = Keypair.random();
+      const fetchFn = jest.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('Aborted', 'AbortError')),
+            { once: true },
+          );
+        });
+      });
+
+      await expect(
+        authenticateWithSep10({
+          authEndpoint: 'https://anchor.example.com/auth',
+          keypair: client,
+          homeDomain: HOME_DOMAIN,
+          serverAccountId: Keypair.random().publicKey(),
+          fetch: fetchFn as unknown as typeof fetch,
+          timeoutMs: 5,
+        }),
+      ).rejects.toMatchObject({
+        code: 'TIMEOUT',
+        name: 'Sep10ClientError',
+      });
+    });
+
+    it('passes AbortSignal through to fetch requests', async () => {
+      const client = Keypair.random();
+      const controller = new AbortController();
+      controller.abort();
+      const fetchFn = jest.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+        return new Promise((_resolve, reject) => {
+          if (init?.signal?.aborted) {
+            reject(new DOMException('Aborted', 'AbortError'));
+            return;
+          }
+          init?.signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('Aborted', 'AbortError')),
+            { once: true },
+          );
+        });
+      });
+
+      await expect(
+        authenticateWithSep10({
+          authEndpoint: 'https://anchor.example.com/auth',
+          keypair: client,
+          homeDomain: HOME_DOMAIN,
+          serverAccountId: Keypair.random().publicKey(),
+          fetch: fetchFn as unknown as typeof fetch,
+          signal: controller.signal,
+          timeoutMs: 0,
+        }),
+      ).rejects.toBeInstanceOf(Sep10ClientError);
+
+      expect(fetchFn).toHaveBeenCalled();
+      const init = fetchFn.mock.calls[0][1] as RequestInit;
+      expect(init.signal).toBeDefined();
+    });
+  });
+
+  describe('client domain', () => {
+    it('co-signs the challenge with the client domain signer', async () => {
+      const clientDomainKeypair = Keypair.random();
+      const { url, serverKeypair, close } = await startServer({
+        resolveClientSigningKey: async (domain) => {
+          expect(domain).toBe('wallet.example.com');
+          return clientDomainKeypair.publicKey();
+        },
+      });
+      const client = Keypair.random();
+
+      try {
+        const token = await authenticateWithSep10({
+          authEndpoint: url,
+          keypair: client,
+          homeDomain: HOME_DOMAIN,
+          clientDomain: 'wallet.example.com',
+          signClientDomain: (transactionXdr, networkPassphrase) => {
+            const tx = new Transaction(transactionXdr, networkPassphrase);
+            tx.sign(clientDomainKeypair);
+            return tx.toXDR();
+          },
+          serverAccountId: serverKeypair.publicKey(),
+          networkPassphrase: Networks.TESTNET,
+        });
+
+        expect(typeof token).toBe('string');
+        expect(token.split('.')).toHaveLength(3);
+      } finally {
+        await close();
+      }
+    });
+
+    it('throws when clientDomain is set without signClientDomain', async () => {
+      const client = Keypair.random();
+
+      await expect(
+        authenticateWithSep10({
+          authEndpoint: 'http://localhost:0/auth',
+          keypair: client,
+          homeDomain: HOME_DOMAIN,
+          clientDomain: 'wallet.example.com',
+        }),
+      ).rejects.toMatchObject({
+        name: 'Sep10ClientError',
+        code: 'CLIENT_DOMAIN_SIGNER_REQUIRED',
+        message: 'signClientDomain is required when clientDomain is set',
+      });
     });
   });
 

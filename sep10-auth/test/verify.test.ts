@@ -1,6 +1,6 @@
 ///<reference types="jest" />
 import { randomBytes } from 'crypto';
-import { Account, Keypair, Networks, Operation, Transaction, TransactionBuilder } from '@stellar/stellar-sdk';
+import { Account, Keypair, MuxedAccount, Networks, Operation, Transaction, TransactionBuilder, WebAuth } from '@stellar/stellar-sdk';
 import { generateChallenge } from '../src/challenge';
 import { verifyChallenge, VerifyErrorCode } from '../src/verify';
 
@@ -576,5 +576,148 @@ describe('verifyChallenge - first operation source must be the client', () => {
 
     expect(result.valid).toBe(false);
     expect(result.address).toBe('');
+  });
+});
+
+
+describe('verifyChallenge - explicit time bounds validation (#1193)', () => {
+  const server = Keypair.random();
+  const client = Keypair.random();
+  const homeDomain = 'example.com';
+  const baseOpts = {
+    serverAccountId: server.publicKey(),
+    networkPassphrase: Networks.TESTNET,
+    homeDomains: homeDomain,
+    webAuthDomain: homeDomain,
+  };
+
+  async function signedForWindow(minTime: number, maxTime: number) {
+    const account = new Account(server.publicKey(), '-1');
+    const tx = new TransactionBuilder(account, {
+      fee: '100',
+      networkPassphrase: Networks.TESTNET,
+      timebounds: { minTime, maxTime },
+    })
+      .addOperation(Operation.manageData({ name: `${homeDomain} auth`, value: randomBytes(48).toString('base64'), source: client.publicKey() }))
+      .addOperation(Operation.manageData({ name: 'web_auth_domain', value: homeDomain, source: server.publicKey() }))
+      .build();
+    tx.sign(server);
+    tx.sign(client);
+    return { xdr: tx.toXDR(), minTime, maxTime };
+  }
+
+  it('accepts an in-range challenge', async () => {
+    const nowSec = 1_700_000_000;
+    const { xdr } = await signedForWindow(nowSec - 10, nowSec + 100);
+    const result = await verifyChallenge(xdr, { ...baseOpts, now: () => nowSec * 1000 });
+    expect(result.valid).toBe(true);
+  });
+
+  it('rejects an early challenge outside tolerance', async () => {
+    const nowSec = 1_700_000_000;
+    const { xdr } = await signedForWindow(nowSec + 1000, nowSec + 2000);
+    const result = await verifyChallenge(xdr, { ...baseOpts, now: () => nowSec * 1000, clockSkewToleranceSec: 30 });
+    expect(result.valid).toBe(false);
+    expect(result.errorCode).toBe('CHALLENGE_EXPIRED');
+  });
+
+  it('rejects a late challenge outside tolerance', async () => {
+    const nowSec = 1_700_000_000;
+    const { xdr } = await signedForWindow(nowSec - 2000, nowSec - 1000);
+    const result = await verifyChallenge(xdr, { ...baseOpts, now: () => nowSec * 1000, clockSkewToleranceSec: 30 });
+    expect(result.valid).toBe(false);
+    expect(result.errorCode).toBe('CHALLENGE_EXPIRED');
+  });
+
+  it('accepts an early/late challenge within tolerance', async () => {
+    const nowSec = 1_700_000_000;
+    const early = await signedForWindow(nowSec + 100, nowSec + 400);
+    const earlyRes = await verifyChallenge(early.xdr, { ...baseOpts, now: () => nowSec * 1000, clockSkewToleranceSec: 500 });
+    expect(earlyRes.valid).toBe(true);
+
+    const late = await signedForWindow(nowSec - 1000, nowSec - 400);
+    const lateRes = await verifyChallenge(late.xdr, { ...baseOpts, now: () => nowSec * 1000, clockSkewToleranceSec: 500 });
+    expect(lateRes.valid).toBe(true);
+  });
+});
+
+
+describe('verifyChallenge - account fields (#1190)', () => {
+  const server = Keypair.random();
+  const homeDomain = 'example.com';
+  const opts = {
+    serverAccountId: server.publicKey(),
+    networkPassphrase: Networks.TESTNET,
+    homeDomains: homeDomain,
+    webAuthDomain: homeDomain,
+  };
+
+  it('populates account/baseAccount for a G... login and omits muxedId', async () => {
+    const client = Keypair.random();
+    const challenge = WebAuth.buildChallengeTx(server, client.publicKey(), homeDomain, 300, Networks.TESTNET, homeDomain);
+    const tx = new Transaction(challenge, Networks.TESTNET);
+    tx.sign(client);
+    const result = await verifyChallenge(tx.toXDR(), opts);
+    expect(result.valid).toBe(true);
+    expect(result.account).toBe(client.publicKey());
+    expect(result.baseAccount).toBe(client.publicKey());
+    expect(result.muxedId).toBeUndefined();
+  });
+
+  it('populates account/baseAccount/muxedId for an M... login', async () => {
+    const base = Keypair.random();
+    const muxed = new MuxedAccount(base.publicKey(), '12345');
+    const mAddress = muxed.accountId();
+    const challenge = WebAuth.buildChallengeTx(server, mAddress, homeDomain, 300, Networks.TESTNET, homeDomain);
+    const tx = new Transaction(challenge, Networks.TESTNET);
+    tx.sign(base);
+    const result = await verifyChallenge(tx.toXDR(), opts);
+    expect(result.valid).toBe(true);
+    expect(result.account).toBe(mAddress);
+    expect(result.baseAccount).toBe(base.publicKey());
+    expect(result.muxedId).toBe('12345');
+  });
+});
+
+
+describe('verifyChallenge - accountLoader outages (#1191)', () => {
+  const server = Keypair.random();
+  const client = Keypair.random();
+  const homeDomain = 'example.com';
+
+  async function signed() {
+    const challenge = WebAuth.buildChallengeTx(server, client.publicKey(), homeDomain, 300, Networks.TESTNET, homeDomain);
+    const tx = new Transaction(challenge, Networks.TESTNET);
+    tx.sign(client);
+    return tx.toXDR();
+  }
+
+  it('returns ACCOUNT_LOAD_FAILED when accountLoader throws', async () => {
+    const xdr = await signed();
+    const result = await verifyChallenge(xdr, {
+      serverAccountId: server.publicKey(),
+      networkPassphrase: Networks.TESTNET,
+      homeDomains: homeDomain,
+      webAuthDomain: homeDomain,
+      accountLoader: async () => {
+        throw new Error('Horizon unreachable');
+      },
+    });
+    expect(result.valid).toBe(false);
+    expect(result.errorCode).toBe('ACCOUNT_LOAD_FAILED');
+    expect(result.error).toBe('sep10-auth: failed to load client account');
+  });
+
+  it('keeps missing account as normal master-key flow', async () => {
+    const xdr = await signed();
+    const result = await verifyChallenge(xdr, {
+      serverAccountId: server.publicKey(),
+      networkPassphrase: Networks.TESTNET,
+      homeDomains: homeDomain,
+      webAuthDomain: homeDomain,
+      accountLoader: async () => null,
+    });
+    expect(result.valid).toBe(true);
+    expect(result.address).toBe(client.publicKey());
   });
 });

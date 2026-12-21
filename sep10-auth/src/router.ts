@@ -15,7 +15,7 @@ import {
   warnIfDefaultNetworkPassphrase,
 } from './challenge';
 import { verifyChallenge, AccountLoader } from './verify';
-import { issueJwt } from './jwt';
+import { assertJwtSecret, issueJwt } from './jwt';
 import { rateLimiter, RateLimiterOptions } from './rate-limiter';
 import { makeErrorBody } from './errors';
 import {
@@ -158,6 +158,11 @@ export function createSep10Router(options: Sep10RouterOptions): Router {
   if (!options.issueToken && !options.jwtSecret) {
     throw new Error('sep10-auth: either jwtSecret or issueToken must be provided');
   }
+  if (options.jwtExpiresInSeconds !== undefined) {
+    if (!Number.isInteger(options.jwtExpiresInSeconds) || options.jwtExpiresInSeconds <= 0) {
+      throw new Error('sep10-auth: jwtExpiresInSeconds must be a positive integer');
+    }
+  }
 
   warnIfDefaultNetworkPassphrase(options.networkPassphrase, 'createSep10Router', logger);
   const networkPassphrase = options.networkPassphrase ?? Networks.TESTNET;
@@ -278,8 +283,17 @@ export function createSep10Router(options: Sep10RouterOptions): Router {
       });
 
       if (!result.valid) {
-        logger.warn('sep10-auth: challenge verification failed', { reason: result.error });
-        res.status(400).json(makeErrorBody(result.error ?? 'invalid challenge transaction', 'invalid_transaction'));
+        logger.warn('sep10-auth: challenge verification failed', {
+          errorCode: result.errorCode,
+          reason: result.error,
+        });
+        if (result.errorCode === 'ACCOUNT_LOAD_FAILED') {
+          res
+            .status(503)
+            .json(makeErrorBody('account lookup unavailable', 'account_load_failed'));
+          return;
+        }
+        res.status(400).json(makeErrorBody('invalid challenge transaction', 'invalid_transaction'));
         return;
       }
 
