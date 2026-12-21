@@ -12,7 +12,7 @@ import {
   assertSep10MiddlewareOptions,
   verifyRequestHeaders,
 } from './middleware';
-import { makeErrorBody, Sep10ErrorCode } from './errors';
+import { getErrorStatus, makeErrorBody } from './errors';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -137,31 +137,15 @@ export const sep10Plugin: FastifyPluginAsync<Sep10FastifyOptions> = fp(
           path: request.url,
         });
 
-        // Map the internal reason to a Sep10ErrorCode
-        let code: Sep10ErrorCode;
-        let status = 401;
-        let message = 'unauthorized';
-        if (result.reason === 'account_load_failed') {
-          code = 'account_load_failed';
-          status = 503;
-          message = 'account lookup unavailable';
-        } else if (result.reason === 'address revoked' || result.reason === 'token revoked') {
-          code = 'token_revoked';
-        } else if (result.reason === 'bearer token too large') {
-          code = 'token_too_large';
-        } else if (result.reason === 'malformed bearer token') {
-          code = 'malformed_token';
-        } else if (result.error === 'invalid_request') {
-          code = 'missing_token';
-        } else {
-          code = 'invalid_token';
-        }
+        const status = getErrorStatus(result.code);
+        const message =
+          result.code === 'account_load_failed' ? 'account lookup unavailable' : 'unauthorized';
 
         const response = reply.code(status);
         if (status === 401) {
           response.header('WWW-Authenticate', result.wwwAuthenticate);
         }
-        response.send(makeErrorBody(message, code, { reason: result.reason }));
+        response.send(makeErrorBody(message, result.code, { reason: result.reason }));
         return;
       }
 

@@ -70,6 +70,39 @@ export type Sep10ErrorCode =
   | 'invalid_transaction';
 
 /**
+ * Single source of truth mapping every {@link Sep10ErrorCode} to its HTTP
+ * status code. Adapters use this map instead of inferring a status from
+ * human-readable reason strings.
+ */
+export const SEP10_ERROR_STATUS: Readonly<Record<Sep10ErrorCode, number>> = {
+  missing_token: 401,
+  malformed_token: 401,
+  token_too_large: 401,
+  invalid_token: 401,
+  token_revoked: 401,
+  account_load_failed: 503,
+  rate_limit_exceeded: 429,
+  missing_account: 400,
+  invalid_account: 400,
+  invalid_home_domain: 400,
+  client_domain_unsupported: 400,
+  invalid_client_domain: 400,
+  invalid_memo: 400,
+  invalid_domain: 400,
+  missing_transaction: 400,
+  transaction_too_large: 400,
+  invalid_transaction: 400,
+};
+
+/**
+ * Returns the HTTP status for a {@link Sep10ErrorCode} from the shared
+ * {@link SEP10_ERROR_STATUS} map.
+ */
+export function getErrorStatus(code: Sep10ErrorCode): number {
+  return SEP10_ERROR_STATUS[code];
+}
+
+/**
  * Standardized JSON error body returned by all sep10-auth components.
  *
  * Every error response from the middleware, rate limiter, and router uses
