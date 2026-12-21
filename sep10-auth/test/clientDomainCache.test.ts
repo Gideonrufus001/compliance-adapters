@@ -56,6 +56,24 @@ describe('client_domain signing key TTL cache (#993)', () => {
     expect(loader).toHaveBeenCalledTimes(2);
   });
 
+  it('dedupes concurrent lookups for the same domain', async () => {
+    let resolve!: (value: string) => void;
+    const loader = jest.fn(
+      () =>
+        new Promise<string>((res) => {
+          resolve = res;
+        }),
+    );
+    const cached = createCachedClientSigningKeyResolver(loader);
+
+    const pending = Promise.all([cached('wallet.example'), cached('wallet.example'), cached('wallet.example')]);
+    expect(loader).toHaveBeenCalledTimes(1);
+
+    resolve('GABC');
+    await expect(pending).resolves.toEqual(['GABC', 'GABC', 'GABC']);
+    expect(cached.getStats()).toEqual({ hits: 0, misses: 1, size: 1 });
+  });
+
   it('validates options', () => {
     const loader = jest.fn();
     expect(() => createCachedClientSigningKeyResolver(loader, { ttlMs: -1 })).toThrow(/ttlMs/);
