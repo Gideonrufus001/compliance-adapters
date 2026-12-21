@@ -116,9 +116,34 @@ app.get('/compliance/status', (req, res) => {
 });
 ```
 
-This is a reference pattern: it re-verifies the raw challenge transaction on
-every request. A production deployment would typically verify once and issue
-a short-lived session token instead — that's out of scope for this package.
+`createSep10Middleware` verifies the signed challenge transaction. For
+subsequent requests, issue a session token after that verification and protect
+routes with `createJwtMiddleware`.
+
+### `verifyJwt(token, options)`, `signJwt(address, options)` and `createJwtMiddleware(options)`
+
+The package exports `verifyJwt` for direct JWT verification and
+`createJwtMiddleware` for Express routes. Tokens use HS256 and carry the
+Stellar address in `sub`; verification enforces the signature, optional issuer,
+expiry, and not-before claims. The middleware sets `req.stellarAddress` and
+optionally checks the configured `RevocationStore` by address.
+
+```ts
+import { createSep10Middleware, createJwtMiddleware, signJwt } from 'sep10-auth';
+
+const secret = process.env.JWT_SECRET!;
+app.post('/login', createSep10Middleware(sep10Options), (req, res) => {
+  res.json({ token: signJwt(req.stellarAddress!, {
+    secret, issuer: 'my-app', expiresInSeconds: 900,
+  }) });
+});
+app.get('/account', createJwtMiddleware({ secret, issuer: 'my-app' }), (req, res) => {
+  res.json({ address: req.stellarAddress });
+});
+```
+
+See [`examples/express-app`](./examples/express-app) for a runnable flow from
+challenge signing through JWT login to a protected route.
 
 ### `rateLimiter(options?)`
 

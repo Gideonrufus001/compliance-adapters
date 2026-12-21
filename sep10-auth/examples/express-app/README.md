@@ -1,8 +1,8 @@
 # SEP-10 Express example
 
-A minimal, runnable Express app showing the full SEP-10 challenge/verify
-roundtrip using this package: `generateChallenge` on a `/challenge` route,
-and `createSep10Middleware` protecting a `/protected` route.
+A minimal Express app showing the full flow: `generateChallenge` on a
+`/challenge` route, SEP-10 verification and JWT issuance on `/login`, then
+`createJwtMiddleware` protecting `/protected`.
 
 The app is built by `createApp()` in [`app.ts`](./app.ts) (app construction is
 kept separate from `server.ts`'s `listen()` call so the routes can be tested
@@ -36,11 +36,16 @@ the comment in `server.ts`) — this is a demo, not a deployment pattern.
    `Transaction.addSignature` / `Keypair.sign`, or a wallet like
    [Freighter](https://www.freighter.app/)) to produce a signed XDR.
 
-3. Call the protected route with the signed XDR as a bearer token:
+3. Exchange the signed XDR for a JWT at `/login`:
 
    ```sh
-   curl -H "Authorization: Bearer <SIGNED_XDR>" http://localhost:3000/protected
+   curl -H "Authorization: Bearer <SIGNED_XDR>" http://localhost:3000/login
    ```
 
-   Returns `{ address }` — the authenticated Stellar account ID — on success,
-   or a `401` with an error reason if the signature or challenge is invalid.
+   Returns `{ token }` on success. Use that token on the protected route:
+
+   ```sh
+   curl -H "Authorization: Bearer <JWT>" http://localhost:3000/protected
+   ```
+
+   Returns `{ address }` — the authenticated Stellar account ID — on success.

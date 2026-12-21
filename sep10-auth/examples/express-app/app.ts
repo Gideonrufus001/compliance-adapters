@@ -1,6 +1,6 @@
 import express from 'express';
 import { Keypair, Networks } from '@stellar/stellar-sdk';
-import { generateChallenge, createSep10Middleware } from '../../src';
+import { generateChallenge, createSep10Middleware, createJwtMiddleware, signJwt } from '../../src';
 
 export interface ExampleAppOptions {
   /**
@@ -13,6 +13,8 @@ export interface ExampleAppOptions {
   homeDomain?: string;
   webAuthDomain?: string;
   networkPassphrase?: string;
+  jwtSecret?: string;
+  jwtIssuer?: string;
 }
 
 export interface ExampleApp {
@@ -32,6 +34,8 @@ export function createApp(options: ExampleAppOptions = {}): ExampleApp {
   const homeDomain = options.homeDomain ?? 'example.com';
   const webAuthDomain = options.webAuthDomain ?? homeDomain;
   const networkPassphrase = options.networkPassphrase ?? Networks.TESTNET;
+  const jwtSecret = options.jwtSecret ?? 'example-only-change-this-secret';
+  const jwtIssuer = options.jwtIssuer ?? 'sep10-auth-example';
 
   const app = express();
   app.use(express.json());
@@ -61,16 +65,30 @@ export function createApp(options: ExampleAppOptions = {}): ExampleApp {
     }
   });
 
-  // Step 2: client signs the challenge with its own wallet and sends the signed
-  // XDR back as a bearer token on any protected route.
+  // Step 2: verify the client's signed challenge once and exchange it for a
+  // short-lived session JWT.
   app.get(
-    '/protected',
+    '/login',
     createSep10Middleware({
       serverAccountId: serverKeypair.publicKey(),
       networkPassphrase,
       homeDomains: homeDomain,
       webAuthDomain,
     }),
+    (req, res) => {
+      res.json({
+        token: signJwt(req.stellarAddress!, {
+          secret: jwtSecret,
+          issuer: jwtIssuer,
+          expiresInSeconds: 900,
+        }),
+      });
+    },
+  );
+
+  app.get(
+    '/protected',
+    createJwtMiddleware({ secret: jwtSecret, issuer: jwtIssuer }),
     (req, res) => {
       res.json({ address: req.stellarAddress });
     },
