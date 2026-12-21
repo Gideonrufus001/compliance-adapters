@@ -17,6 +17,8 @@ import { makeErrorBody, Sep10ErrorCode } from './errors';
 declare module 'fastify' {
   interface FastifyRequest {
     stellarAddress?: string;
+    /** Identifier (`jti`) of the verified token; use with `RevocationStore.revokeToken`. */
+    stellarTokenId?: string;
     /** Wallet client domain from the verified challenge, when present. */
     stellarClientDomain?: string;
   }
@@ -26,7 +28,12 @@ declare module 'fastify' {
   }
 }
 
-export interface Sep10FastifyOptions extends Sep10MiddlewareOptions {
+export interface Sep10FastifyOptions extends Omit<Sep10MiddlewareOptions, 'getToken'> {
+  /**
+   * Custom token extractor, e.g. to read the token from a cookie or header
+   * instead of `Authorization: Bearer`. Receives the Fastify request.
+   */
+  getToken?: (request: FastifyRequest) => string | undefined;
   /**
    * Authenticate every route in the scope the plugin is registered in, the
    * counterpart of `app.use(createSep10Middleware(...))` in Express. Set to
@@ -96,17 +103,27 @@ export interface Sep10FastifyOptions extends Sep10MiddlewareOptions {
 export const sep10Plugin: FastifyPluginAsync<Sep10FastifyOptions> = fp(
   async (fastify: FastifyInstance, options: Sep10FastifyOptions) => {
     const logger = options.logger ?? noopLogger;
-    assertSep10MiddlewareOptions(options);
+    const { getToken, ...coreOptions } = options;
+    assertSep10MiddlewareOptions(coreOptions);
 
     fastify.decorateRequest('stellarAddress', undefined);
+    fastify.decorateRequest('stellarTokenId', undefined);
     fastify.decorateRequest('stellarClientDomain', undefined);
 
     const authenticate = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
-      let result = await verifyRequestHeaders(request.headers, options);
+      let result = getToken
+        ? await verifyRequestHeaders(
+            (() => {
+              const token = getToken(request);
+              return token ? { authorization: `Bearer ${token}` } : {};
+            })(),
+            coreOptions,
+          )
+        : await verifyRequestHeaders(request.headers, coreOptions);
 
-      if (result.ok && options.revocationStore) {
+      if (result.ok && coreOptions.revocationStore) {
         try {
-          result = await applyRevocationStore(result, options);
+          result = await applyRevocationStore(result, coreOptions);
         } catch (error) {
           logger.error('sep10-auth: revocation store lookup failed', error);
           throw error;
@@ -153,6 +170,7 @@ export const sep10Plugin: FastifyPluginAsync<Sep10FastifyOptions> = fp(
         path: request.url,
       });
       request.stellarAddress = result.address;
+      request.stellarTokenId = result.jti;
       request.stellarClientDomain = result.clientDomain;
     };
 
