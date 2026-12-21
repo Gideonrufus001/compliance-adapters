@@ -156,6 +156,16 @@ await verifyChallenge(signedXDR, {
 It must be finite and non-negative; otherwise verification fails with
 `INVALID_OPTIONS`.
 
+#### Error handling
+
+`verifyChallenge` returns stable `errorCode` values (for example
+`CHALLENGE_EXPIRED`, `WRONG_SIGNER`, `ACCOUNT_LOAD_FAILED`) and a human-readable
+`error` message for logs/diagnostics. HTTP adapters (middleware/router/Fastify)
+return stable JSON error `code`s and fixed messages to clients, and log the
+detailed verification reason server-side. Account loader transport failures are
+reported as `account_load_failed` (HTTP 503), while a missing on-ledger account
+(`accountLoader` returns `null`) is treated as a normal SEP-10 master-key case.
+
 ### SEP-45 prototype (contract accounts)
 ### `authenticateWithSep10(options)`
 
@@ -463,10 +473,10 @@ is the number of seconds until the window resets.
 When the limit is exceeded the middleware responds with **429** and a JSON body:
 
 ```json
-{ "error": "rate_limit_exceeded", "retryAfter": 15 }
+{ "error": "Too many requests", "code": "rate_limit_exceeded", "details": { "retryAfter": 15 } }
 ```
 
-`retryAfter` is the number of whole seconds until the oldest request in the
+`details.retryAfter` is the number of whole seconds until the oldest request in the
 window falls out (at least `1`). The `Retry-After` header is set to the same
 value.
 

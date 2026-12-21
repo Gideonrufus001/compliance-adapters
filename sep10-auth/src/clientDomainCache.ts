@@ -55,6 +55,7 @@ export function createCachedClientSigningKeyResolver(
   }
   const now = options.now ?? Date.now;
   const cache = new Map<string, CacheEntry>();
+  const inflight = new Map<string, Promise<string>>();
   let hits = 0;
   let misses = 0;
 
@@ -70,18 +71,32 @@ export function createCachedClientSigningKeyResolver(
     }
     if (entry) cache.delete(clientDomain);
 
+    const pending = inflight.get(clientDomain);
+    if (pending) {
+      return pending;
+    }
+
     misses++;
     options.metrics?.increment?.('miss');
-    const signingKey = await resolve(clientDomain);
-    if (typeof signingKey !== 'string' || signingKey.length === 0) {
-      throw new Error(`sep10-auth: no SIGNING_KEY for client_domain "${clientDomain}"`);
-    }
-    cache.set(clientDomain, { signingKey, expiresAt: now() + ttlMs });
-    if (cache.size > maxSize) {
-      const oldest = cache.keys().next().value;
-      if (oldest !== undefined) cache.delete(oldest);
-    }
-    return signingKey;
+    const promise = (async () => {
+      try {
+        const signingKey = await resolve(clientDomain);
+        if (typeof signingKey !== 'string' || signingKey.length === 0) {
+          throw new Error(`sep10-auth: no SIGNING_KEY for client_domain "${clientDomain}"`);
+        }
+        cache.set(clientDomain, { signingKey, expiresAt: now() + ttlMs });
+        if (cache.size > maxSize) {
+          const oldest = cache.keys().next().value;
+          if (oldest !== undefined) cache.delete(oldest);
+        }
+        return signingKey;
+      } finally {
+        inflight.delete(clientDomain);
+      }
+    })();
+
+    inflight.set(clientDomain, promise);
+    return promise;
   }) as CachedClientSigningKeyResolver;
 
   cached.getStats = () => ({ hits, misses, size: cache.size });

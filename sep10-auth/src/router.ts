@@ -14,7 +14,7 @@ import {
   assertBareDomain,
 } from './challenge';
 import { verifyChallenge, AccountLoader } from './verify';
-import { issueJwt } from './jwt';
+import { assertJwtSecret, issueJwt } from './jwt';
 import { rateLimiter, RateLimiterOptions } from './rate-limiter';
 import { makeErrorBody } from './errors';
 import {
@@ -281,8 +281,17 @@ export function createSep10Router(options: Sep10RouterOptions): Router {
       });
 
       if (!result.valid) {
-        logger.warn('sep10-auth: challenge verification failed', { reason: result.error });
-        res.status(400).json(makeErrorBody(result.error ?? 'invalid challenge transaction', 'invalid_transaction'));
+        logger.warn('sep10-auth: challenge verification failed', {
+          errorCode: result.errorCode,
+          reason: result.error,
+        });
+        if (result.errorCode === 'ACCOUNT_LOAD_FAILED') {
+          res
+            .status(503)
+            .json(makeErrorBody('account lookup unavailable', 'account_load_failed'));
+          return;
+        }
+        res.status(400).json(makeErrorBody('invalid challenge transaction', 'invalid_transaction'));
         return;
       }
 
