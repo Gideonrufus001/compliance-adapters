@@ -17,6 +17,8 @@ declare global {
       stellarAddress?: string;
       /** Identifier (`jti`) of the verified token; use with `RevocationStore.revokeToken`. */
       stellarTokenId?: string;
+      /** Wallet client domain from the verified challenge, when present. */
+      stellarClientDomain?: string;
     }
   }
 }
@@ -71,11 +73,6 @@ export function parseBearerToken(header: string): ParseBearerTokenResult {
     return { ok: false, reason: 'missing bearer token' };
   }
 
-  // Split on a single space only. RFC 7235 §2.1 says the token68 value is
-  // a single contiguous string, so legitimate Bearer headers are exactly
-  // two whitespace-separated parts. We split on the first space only so that
-  // a token that itself contains spaces is never silently truncated — instead
-  // it produces the correct "malformed" error.
   const spaceIndex = header.indexOf(' ');
   if (spaceIndex === -1) {
     // e.g. "Bearer" with no space at all
@@ -89,15 +86,14 @@ export function parseBearerToken(header: string): ParseBearerTokenResult {
     return { ok: false, reason: 'missing bearer token' };
   }
 
-  // Reject trailing-space-only values and anything with embedded whitespace
-  // (a valid XDR token is a single base64 string with no spaces).
-  const token = rest.trim();
+  // Allow one or more spaces after the scheme (RFC 9110) while still rejecting
+  // tokens that contain inner whitespace.
+  const token = rest.replace(/^ +/, '');
   if (!token) {
     return { ok: false, reason: 'missing bearer token' };
   }
 
-  // A legitimate Bearer token must not contain internal whitespace.
-  if (/\s/.test(rest)) {
+  if (/\s/.test(token)) {
     return { ok: false, reason: 'malformed bearer token' };
   }
 
@@ -186,7 +182,7 @@ export type RequestHeaders = Record<string, string | string[] | undefined>;
  * ```
  */
 export type AuthenticateRequestResult =
-  | { ok: true; address: string; jti?: string }
+  | { ok: true; address: string; jti?: string; clientDomain?: string }
   | {
       ok: false;
       error: BearerErrorCode;
@@ -326,9 +322,12 @@ export async function verifyRequestHeaders(
     );
   }
 
-  return result.jti !== undefined
-    ? { ok: true, address: result.address, jti: result.jti }
-    : { ok: true, address: result.address };
+  return {
+    ok: true,
+    address: result.address,
+    ...(result.jti !== undefined ? { jti: result.jti } : {}),
+    ...(result.clientDomain ? { clientDomain: result.clientDomain } : {}),
+  };
 }
 
 /**
@@ -460,9 +459,17 @@ export function createSep10Middleware(options: Sep10MiddlewareOptions): RequestH
   // ── Request handler ─────────────────────────────────────────────────────────
 
   return async (req, res, next) => {
-    const rawToken: ParseBearerTokenResult = options.getToken
-      ? parseCustomToken(options.getToken(req))
-      : parseBearerToken(req.header('Authorization') ?? '');
+    let rawToken: ParseBearerTokenResult;
+    try {
+      rawToken = options.getToken
+        ? parseCustomToken(options.getToken(req))
+        : parseBearerToken(req.header('Authorization') ?? '');
+    } catch (error) {
+      // A throwing custom extractor is forwarded to Express error handling instead of
+      // leaking as an unhandled rejection from this async middleware.
+      next(error);
+      return;
+    }
 
     // Use verifyRequestHeaders with the already-parsed token by constructing a
     // synthetic headers object, or delegate directly to the header-based path.
@@ -537,6 +544,7 @@ export function createSep10Middleware(options: Sep10MiddlewareOptions): RequestH
     logger.debug('sep10-auth: request authenticated', { address: result.address, path: req.path });
     req.stellarAddress = result.address;
     req.stellarTokenId = result.jti;
+    req.stellarClientDomain = result.clientDomain;
     next();
   };
 }

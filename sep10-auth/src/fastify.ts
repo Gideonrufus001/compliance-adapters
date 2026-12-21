@@ -17,6 +17,8 @@ import { makeErrorBody, Sep10ErrorCode } from './errors';
 declare module 'fastify' {
   interface FastifyRequest {
     stellarAddress?: string;
+    /** Wallet client domain from the verified challenge, when present. */
+    stellarClientDomain?: string;
   }
   interface FastifyInstance {
     /** `preHandler` that authenticates a single route. See {@link Sep10FastifyOptions.global}. */
@@ -97,6 +99,7 @@ export const sep10Plugin: FastifyPluginAsync<Sep10FastifyOptions> = fp(
     assertSep10MiddlewareOptions(options);
 
     fastify.decorateRequest('stellarAddress', undefined);
+    fastify.decorateRequest('stellarClientDomain', undefined);
 
     const authenticate = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
       let result = await verifyRequestHeaders(request.headers, options);
@@ -150,6 +153,7 @@ export const sep10Plugin: FastifyPluginAsync<Sep10FastifyOptions> = fp(
         path: request.url,
       });
       request.stellarAddress = result.address;
+      request.stellarClientDomain = result.clientDomain;
     };
 
     fastify.decorate('sep10Authenticate', authenticate);

@@ -45,6 +45,11 @@ describe('parseBearerToken', () => {
     }
   });
 
+  it('allows one or more spaces after the scheme', () => {
+    expect(parseBearerToken('Bearer  abc')).toEqual({ ok: true, token: 'abc' });
+    expect(parseBearerToken('Bearer    abc123token')).toEqual({ ok: true, token: 'abc123token' });
+  });
+
   it('returns ok:false for an empty header string', () => {
     const result = parseBearerToken('');
     expect(result.ok).toBe(false);
@@ -608,6 +613,39 @@ describe('createSep10Middleware - custom token extractor (#772)', () => {
     );
 
     expect(spy).toHaveBeenCalledWith('abc', expect.anything());
+    spy.mockRestore();
+  });
+
+  it('forwards getToken errors to next instead of throwing', async () => {
+    const error = new Error('boom');
+    const middleware = createSep10Middleware({
+      ...options,
+      getToken: () => {
+        throw error;
+      },
+    });
+    const res = makeRes();
+    const next = jest.fn();
+
+    await middleware(makeReq(undefined), res, next as unknown as NextFunction);
+
+    expect(next).toHaveBeenCalledWith(error);
+    expect(res.status).not.toHaveBeenCalled();
+  });
+
+  it('sets req.stellarClientDomain when the challenge includes a client domain', async () => {
+    const spy = jest
+      .spyOn(verifyModule, 'verifyChallenge')
+      .mockResolvedValue({ valid: true, address: 'GCLIENT', clientDomain: 'wallet.example' });
+    const middleware = createSep10Middleware(options);
+    const req = makeReq('Bearer abc');
+    const next = jest.fn();
+
+    await middleware(req, makeRes(), next as unknown as NextFunction);
+
+    expect(req.stellarAddress).toBe('GCLIENT');
+    expect(req.stellarClientDomain).toBe('wallet.example');
+    expect(next).toHaveBeenCalledWith();
     spy.mockRestore();
   });
 });

@@ -1,5 +1,6 @@
 import { Account, Keypair, MuxedAccount, Networks, Transaction } from '@stellar/stellar-sdk';
 import {
+  assertBareDomain,
   generateChallenge,
   InvalidClientAddressError,
   InvalidDomainError,
@@ -9,6 +10,31 @@ import {
   ServerKeypairCannotSignError,
   UnknownHomeDomainError,
 } from '../src/challenge';
+
+describe('assertBareDomain', () => {
+  it.each(['example.com', 'auth.example.com', 'localhost', 'localhost:8000', 'a.b-c.example'])(
+    'accepts valid bare domain %p',
+    (value) => {
+      expect(() => assertBareDomain('homeDomain', value)).not.toThrow();
+    },
+  );
+
+  it.each([
+    '',
+    'https://example.com',
+    'http://example.com',
+    'example.com/',
+    'example.com/path',
+    'exa mple.com',
+    'user@host',
+    'a.com?x=1',
+    'a"b',
+    'localhost:8000/',
+    ':8000',
+  ])('rejects invalid domain %p', (value) => {
+    expect(() => assertBareDomain('homeDomain', value)).toThrow(InvalidDomainError);
+  });
+});
 
 describe('generateChallenge', () => {
   const homeDomain = 'localhost:3000';
