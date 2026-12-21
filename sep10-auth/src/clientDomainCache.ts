@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { StellarToml } from '@stellar/stellar-sdk';
+import { StellarToml, StrKey } from '@stellar/stellar-sdk';
 
 /** Resolves the `SIGNING_KEY` published by a wallet's `client_domain`. */
 export type ClientSigningKeyResolver = (clientDomain: string) => string | Promise<string>;
@@ -104,17 +104,36 @@ export function createCachedClientSigningKeyResolver(
   return cached;
 }
 
+export interface ClientDomainTomlResolverOptions {
+  /** Timeout in milliseconds for the stellar.toml fetch. */
+  timeoutMs?: number;
+}
+
 /**
  * Resolves a wallet's `SIGNING_KEY` from `https://<domain>/.well-known/stellar.toml`
  * using the Stellar SDK. Pair it with {@link createCachedClientSigningKeyResolver}
  * to avoid a network fetch on every challenge.
  */
-export function createClientDomainTomlResolver(): ClientSigningKeyResolver {
+export function createClientDomainTomlResolver(
+  options: ClientDomainTomlResolverOptions = {},
+): ClientSigningKeyResolver {
+  if (
+    options.timeoutMs !== undefined &&
+    (!Number.isInteger(options.timeoutMs) || options.timeoutMs <= 0)
+  ) {
+    throw new Error('sep10-auth: clientDomainTomlResolver.timeoutMs must be a positive integer');
+  }
   return async (clientDomain: string) => {
-    const toml = await StellarToml.Resolver.resolve(clientDomain);
+    const toml = await StellarToml.Resolver.resolve(
+      clientDomain,
+      options.timeoutMs !== undefined ? { timeout: options.timeoutMs } : undefined,
+    );
     const signingKey = (toml as { SIGNING_KEY?: string }).SIGNING_KEY;
     if (!signingKey) {
       throw new Error(`sep10-auth: no SIGNING_KEY in stellar.toml for "${clientDomain}"`);
+    }
+    if (!StrKey.isValidEd25519PublicKey(signingKey)) {
+      throw new Error(`sep10-auth: invalid SIGNING_KEY in stellar.toml for "${clientDomain}"`);
     }
     return signingKey;
   };

@@ -157,8 +157,10 @@ export function createSep10Router(options: Sep10RouterOptions): Router {
   if (!options.issueToken && !options.jwtSecret) {
     throw new Error('sep10-auth: either jwtSecret or issueToken must be provided');
   }
-  if (options.jwtSecret !== undefined) {
-    assertJwtSecret(options.jwtSecret);
+  if (options.jwtExpiresInSeconds !== undefined) {
+    if (!Number.isInteger(options.jwtExpiresInSeconds) || options.jwtExpiresInSeconds <= 0) {
+      throw new Error('sep10-auth: jwtExpiresInSeconds must be a positive integer');
+    }
   }
 
   const networkPassphrase = options.networkPassphrase ?? Networks.TESTNET;
