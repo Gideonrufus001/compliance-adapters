@@ -21,6 +21,8 @@ declare module 'fastify' {
     stellarTokenId?: string;
     /** Wallet client domain from the verified challenge, when present. */
     stellarClientDomain?: string;
+    /** Memo from the verified challenge, when present (shared accounts). */
+    stellarMemo?: string;
   }
   interface FastifyInstance {
     /** `preHandler` that authenticates a single route. See {@link Sep10FastifyOptions.global}. */
@@ -109,6 +111,7 @@ export const sep10Plugin: FastifyPluginAsync<Sep10FastifyOptions> = fp(
     fastify.decorateRequest('stellarAddress', undefined);
     fastify.decorateRequest('stellarTokenId', undefined);
     fastify.decorateRequest('stellarClientDomain', undefined);
+    fastify.decorateRequest('stellarMemo', undefined);
 
     const authenticate = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
       let result = getToken
@@ -156,6 +159,7 @@ export const sep10Plugin: FastifyPluginAsync<Sep10FastifyOptions> = fp(
       request.stellarAddress = result.address;
       request.stellarTokenId = result.jti;
       request.stellarClientDomain = result.clientDomain;
+      request.stellarMemo = result.memo;
     };
 
     fastify.decorate('sep10Authenticate', authenticate);

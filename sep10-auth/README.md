@@ -137,7 +137,10 @@ if (result.valid) {
 For a muxed client account, `result.account` is the `M...` address,
 `result.baseAccount` is the underlying `G...` account and `result.muxedId` is
 the mux id (decimal string). For a plain `G...` account `account` and
-`baseAccount` are equal and `muxedId` is absent.
+`baseAccount` are equal and `muxedId` is absent. When the challenge carries a
+memo, `result.memo` contains it (text/id memos as their string value, hash and
+return memos as lowercase hex); SEP-10 identifies a sub-user of a shared
+account with the token subject `G...:memo`.
 
 #### `clockSkewToleranceSec`
 
@@ -273,8 +276,9 @@ prototype's limits.
 
 An Express middleware factory. Expects the signed challenge transaction XDR on
 each request as `Authorization: Bearer <base64-xdr>`, and sets
-`req.stellarAddress` (and `req.stellarClientDomain` when the verified challenge
-includes a client domain) on success.
+`req.stellarAddress` (plus `req.stellarClientDomain` and `req.stellarMemo`
+when the verified challenge includes them) on success. `req.stellarMemo` is
+the SEP-10 sub-user suffix used in `G...:memo` token subjects.
 
 ```ts
 import express from 'express';
@@ -310,12 +314,11 @@ a short-lived session token instead — that's out of scope for this package.
 
 A Fastify plugin, imported from `sep10-auth/fastify`, that shares its
 authentication logic with `createSep10Middleware` through
-`authenticateRequest(headers, options)` and decorates `request.stellarAddress`,
-`request.stellarTokenId` (the verified token's `jti`), and
-`request.stellarClientDomain` when present. It takes the same options as
-`createSep10Middleware` plus `global`, including `getToken` for custom token
-extraction (for example from a cookie or header). `fastify` and
-`fastify-plugin` are optional peer dependencies.
+`authenticateRequest(headers, options)` and decorates `request.stellarAddress`
+(plus `request.stellarClientDomain` and `request.stellarMemo` when present).
+It takes the same options as
+`createSep10Middleware` plus `global`. `fastify` and `fastify-plugin` are
+optional peer dependencies.
 
 ```ts
 import Fastify from 'fastify';
@@ -351,10 +354,17 @@ Failures respond `{ "error": "<message>" }` with `400` (invalid request or
 challenge) or `429` (rate limited).
 
 A machine-readable [OpenAPI 3.1](./openapi.yaml) description of these routes
-(challenge, token exchange and revocation) lives in
+(challenge, token exchange, CORS preflight and token introspection) lives in
 [`openapi.yaml`](./openapi.yaml). It is validated in CI with
-`npm run lint:openapi` (Redocly CLI); run the same command locally after
+`npm run openapi:validate` (Redocly CLI); run the same command locally after
 changing the router's request or response shapes.
+
+Tokens issued by the built-in JWT issuer use the SEP-10 subject `G...:memo`
+when the challenge carried a memo, or just `G...` otherwise. A custom
+`issueToken` receives that same subject as its first argument and the raw memo
+in its context. A `memo` combined with a muxed `M...` account is a client
+mistake and returns `400` with code `memo_with_muxed_account`; the mux id
+already identifies the sub-user.
 
 ```ts
 import express from 'express';
@@ -378,15 +388,58 @@ app.use(
 | `path` | `/auth` | Mount path for both SEP-10 endpoints. Set this when `WEB_AUTH_ENDPOINT` uses a different path. |
 | `networkPassphrase` | `Networks.TESTNET` | Stellar network passphrase. |
 | `challengeTimeoutSeconds` | `300` | Challenge lifetime. |
+| `clockSkewToleranceSec` | `0` | Extra clock-skew tolerance forwarded to `verifyChallenge` when exchanging a token (`minTime - tolerance`, `maxTime + tolerance`). Must be finite and non-negative. |
+| `cors` | `false` | Enable CORS on `/auth`, including `OPTIONS` preflight. Pass `true` for permissive defaults or a `Sep10CorsOptions` object (`origin`, `methods`, `allowedHeaders`, `exposedHeaders`, `credentials`, `maxAge`) to restrict it. See below. |
 | `rateLimit` | `{}` | Options for the built-in `rateLimiter`, or `false` to disable it. |
 | `jwtSecret` | — | HMAC secret for the built-in HS256 JWT issuer (`issueJwt`). Required unless `issueToken` is set. |
 | `jwtExpiresInSeconds` | `86400` | Lifetime of issued tokens. |
 | `jwtIssuer` | `https://<first home domain>` | The JWT `iss` claim. |
-| `issueToken` | — | Replaces the built-in JWT issuer: `(account, { clientDomain, transaction }) => string \| Promise<string>`. |
+| `issueToken` | — | Replaces the built-in JWT issuer: `(subject, { clientDomain, memo, transaction }) => string \| Promise<string>`, where `subject` is `G...:memo` when a memo is present. |
 | `resolveClientSigningKey` | — | Resolves a `client_domain`'s `SIGNING_KEY`. Without it, requests with `client_domain` get `400`. Results are cached automatically (see below). |
 | `clientDomainCache` | — | TTL/size-limit settings for the resolver cache: `{ ttlMs, maxSize, metrics }`. |
 | `maxTransactionLength` | `8192` | Maximum accepted length of the posted transaction. |
 | `logger` | `noopLogger` | Injectable logger. |
+
+### Browser wallets and CORS
+
+SEP-10 endpoints are often called from a browser wallet on a different origin.
+The router does not enable CORS by default. Set `cors` to handle `OPTIONS
+/auth` preflights and add the response headers on the auth routes:
+
+```ts
+app.use(
+  createSep10Router({
+    serverKeypair,
+    homeDomain: 'example.com',
+    jwtSecret: process.env.SEP10_JWT_SECRET!,
+    cors: {
+      origin: 'https://wallet.example',
+      methods: ['GET', 'POST'],
+      allowedHeaders: ['Authorization', 'Content-Type'],
+      credentials: false,
+    },
+  }),
+);
+```
+
+`cors: true` allows any origin (`*`), GET/POST/OPTIONS and the `Authorization`
+and `Content-Type` headers. With `credentials: true` the request origin is
+reflected rather than `*`, as browsers require. When the options object is
+omitted, `allowedHeaders` echoes the headers the browser requested in the
+preflight.
+
+Alternatively, leave the router unchanged and mount the `cors` package ahead
+of it:
+
+```ts
+import cors from 'cors';
+
+app.use(cors({ origin: 'https://wallet.example' }));
+app.use(createSep10Router({ serverKeypair, homeDomain: 'example.com', jwtSecret }));
+```
+
+Do not enable both mechanisms at once. Only allow origins you trust, and keep
+`credentials: true` limited to those origins.
 
 ### Caching `client_domain` stellar.toml lookups
 

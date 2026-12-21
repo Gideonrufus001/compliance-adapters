@@ -195,6 +195,14 @@ export interface VerifyResult {
    */
   clientDomain?: string;
   /**
+   * The memo carried by the verified challenge, when present. Text and id
+   * memos are returned as their string value; hash and return memos are
+   * returned as lowercase hex. Present only when `valid` is `true` and the
+   * transaction actually carries a memo. SEP-10 tokens for shared accounts
+   * use `G...:memo` as the `sub` claim.
+   */
+  memo?: string;
+  /**
    * Identifier of the verified token (`jti`): the hex-encoded hash of the
    * challenge transaction. Present only when `valid` is `true`. Pass it to
    * `RevocationStore.revokeToken` to sign out one session without affecting
@@ -534,8 +542,9 @@ export async function verifyChallenge(
         }
       }
 
+      const txMemo = encodeMemo(tx.memo);
+
       if (options.expectedMemo !== undefined) {
-        const txMemo = encodeMemo(tx.memo);
         const isBinaryMemo = tx.memo.type === 'hash' || tx.memo.type === 'return';
         const matches = isBinaryMemo
           ? txMemo === options.expectedMemo.toLowerCase()
@@ -563,6 +572,7 @@ export async function verifyChallenge(
         ...(muxed ? { muxedId: muxed.id() } : {}),
         jti: tx.hash().toString('hex'),
         ...(clientDomain ? { clientDomain } : {}),
+        ...(txMemo ? { memo: txMemo } : {}),
       };
     } catch (error) {
       lastError = error;

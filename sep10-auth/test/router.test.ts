@@ -3,7 +3,7 @@
 import express from 'express';
 import request from 'supertest';
 import { createHmac } from 'crypto';
-import { Keypair, Networks, Transaction } from '@stellar/stellar-sdk';
+import { Keypair, Networks, StrKey, Transaction } from '@stellar/stellar-sdk';
 import { createSep10Router } from '../src/router';
 import { issueJwt } from '../src/jwt';
 
@@ -33,8 +33,23 @@ function decodeJwt(token: string): { header: any; claims: any; signature: string
   };
 }
 
-async function signedChallenge(app: express.Express, client: Keypair): Promise<string> {
-  const res = await request(app).get('/auth').query({ account: client.publicKey() });
+function muxedAddress(baseAccount: string, id: bigint): string {
+  const idBytes = Buffer.alloc(8);
+  idBytes.writeBigUInt64BE(id);
+  return StrKey.encodeMed25519PublicKey(
+    Buffer.concat([StrKey.decodeEd25519PublicKey(baseAccount), idBytes]),
+  );
+}
+
+async function signedChallenge(
+  app: express.Express,
+  client: Keypair,
+  query: Record<string, string> = {},
+): Promise<string> {
+  const res = await request(app)
+    .get('/auth')
+    .query({ account: client.publicKey(), ...query });
+  expect(res.status).toBe(200);
   const tx = new Transaction(res.body.transaction, res.body.network_passphrase);
   tx.sign(client);
   return tx.toXDR();
@@ -360,6 +375,151 @@ describe('createSep10Router', () => {
         code: 'invalid_transaction',
       });
       expect(JSON.stringify(res.body)).not.toContain('sep10-auth:');
+    });
+  });
+
+  describe('memo support (#1217)', () => {
+    it('issues a token whose subject is G...:memo for a shared account', async () => {
+      const { app } = makeApp();
+      const client = Keypair.random();
+      const signed = await signedChallenge(app, client, { memo: '42' });
+
+      const res = await request(app).post('/auth').send({ transaction: signed });
+
+      expect(res.status).toBe(200);
+      expect(decodeJwt(res.body.token).claims.sub).toBe(`${client.publicKey()}:42`);
+    });
+
+    it('passes the SEP-10 subject and memo to a custom issueToken', async () => {
+      const issueToken = jest.fn().mockReturnValue('custom-token');
+      const { app } = makeApp({ jwtSecret: undefined, issueToken });
+      const client = Keypair.random();
+      const signed = await signedChallenge(app, client, { memo: '7' });
+
+      const res = await request(app).post('/auth').send({ transaction: signed });
+
+      expect(res.status).toBe(200);
+      expect(issueToken).toHaveBeenCalledWith(
+        `${client.publicKey()}:7`,
+        expect.objectContaining({ memo: '7', transaction: signed }),
+      );
+    });
+
+    it('returns 400 when a memo is combined with a muxed account (#1218)', async () => {
+      const { app } = makeApp();
+      const muxed = muxedAddress(Keypair.random().publicKey(), 12345n);
+
+      const res = await request(app).get('/auth').query({ account: muxed, memo: '42' });
+
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('memo_with_muxed_account');
+      expect(res.body.error).toMatch(/memo/i);
+      expect(res.body.error).toMatch(/muxed/i);
+    });
+  });
+
+  describe('clockSkewToleranceSec (#1219)', () => {
+    it('accepts an expired challenge only when tolerance is configured', async () => {
+      const fixedNow = 1_700_000_000_000;
+      const elapsedMs = 600_000; // Beyond the SDK's 300s grace window.
+      const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(fixedNow);
+      try {
+        const client = Keypair.random();
+
+        const strict = makeApp({ challengeTimeoutSeconds: 1 });
+        const strictSigned = await signedChallenge(strict.app, client);
+        nowSpy.mockReturnValue(fixedNow + elapsedMs);
+        const rejected = await request(strict.app)
+          .post('/auth')
+          .send({ transaction: strictSigned });
+        expect(rejected.status).toBe(400);
+
+        nowSpy.mockReturnValue(fixedNow);
+        const lenient = makeApp({ challengeTimeoutSeconds: 1, clockSkewToleranceSec: 400 });
+        const lenientSigned = await signedChallenge(lenient.app, client);
+        nowSpy.mockReturnValue(fixedNow + elapsedMs);
+        const accepted = await request(lenient.app)
+          .post('/auth')
+          .send({ transaction: lenientSigned });
+        expect(accepted.status).toBe(200);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+  });
+
+  describe('cors (#1220)', () => {
+    it('answers preflight with 204 and the configured headers', async () => {
+      const { app } = makeApp({
+        cors: {
+          origin: 'https://wallet.example',
+          methods: ['GET', 'POST'],
+          allowedHeaders: ['Authorization', 'Content-Type'],
+          maxAge: 600,
+        },
+      });
+
+      const res = await request(app)
+        .options('/auth')
+        .set('Origin', 'https://wallet.example')
+        .set('Access-Control-Request-Method', 'POST')
+        .set('Access-Control-Request-Headers', 'Authorization, Content-Type');
+
+      expect(res.status).toBe(204);
+      expect(res.headers['access-control-allow-origin']).toBe('https://wallet.example');
+      expect(res.headers['access-control-allow-methods']).toBe('GET, POST');
+      expect(res.headers['access-control-allow-headers']).toBe('Authorization, Content-Type');
+      expect(res.headers['access-control-max-age']).toBe('600');
+      expect(res.headers.vary).toBe('Origin');
+    });
+
+    it('does not consume rate-limit tokens on preflight', async () => {
+      const { app } = makeApp({ cors: true, rateLimit: { maxRequests: 1, windowMs: 60_000 } });
+      await request(app)
+        .options('/auth')
+        .set('Origin', 'https://wallet.example')
+        .set('Access-Control-Request-Method', 'POST');
+
+      const res = await request(app).get('/auth').query({ account: Keypair.random().publicKey() });
+
+      expect(res.status).toBe(200);
+      expect(res.headers['ratelimit-remaining']).toBe('0');
+    });
+
+    it('sets CORS headers on real responses for allowed origins only', async () => {
+      const { app } = makeApp({
+        cors: {
+          origin: ['https://wallet.example'],
+          credentials: true,
+          exposedHeaders: ['X-Token'],
+        },
+      });
+      const account = Keypair.random().publicKey();
+
+      const allowed = await request(app)
+        .get('/auth')
+        .query({ account })
+        .set('Origin', 'https://wallet.example');
+      expect(allowed.headers['access-control-allow-origin']).toBe('https://wallet.example');
+      expect(allowed.headers['access-control-allow-credentials']).toBe('true');
+      expect(allowed.headers['access-control-expose-headers']).toBe('X-Token');
+
+      const denied = await request(app)
+        .get('/auth')
+        .query({ account })
+        .set('Origin', 'https://evil.example');
+      expect(denied.headers['access-control-allow-origin']).toBeUndefined();
+    });
+
+    it('leaves CORS disabled by default', async () => {
+      const { app } = makeApp();
+      const res = await request(app)
+        .options('/auth')
+        .set('Origin', 'https://wallet.example')
+        .set('Access-Control-Request-Method', 'POST');
+
+      expect(res.headers['access-control-allow-origin']).toBeUndefined();
+      expect(res.status).not.toBe(204);
     });
   });
 

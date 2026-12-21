@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-import type { Router } from 'express';
+import type { RequestHandler, Router } from 'express';
 import { Keypair, Networks } from '@stellar/stellar-sdk';
 import { type Logger, noopLogger } from '@compliance-adapters/logger';
 import {
@@ -11,6 +11,7 @@ import {
   InvalidClientAddressError,
   InvalidDomainError,
   InvalidMemoError,
+  MemoWithMuxedAccountError,
   assertBareDomain,
   warnIfDefaultNetworkPassphrase,
 } from './challenge';
@@ -22,6 +23,35 @@ import {
   createCachedClientSigningKeyResolver,
   type ClientDomainCacheOptions,
 } from './clientDomainCache';
+
+/**
+ * Optional CORS behaviour for the SEP-10 `/auth` routes, including the
+ * `OPTIONS` preflight. Mirrors the commonly used `cors` package option names so
+ * deployments can keep a single configuration style.
+ */
+export interface Sep10CorsOptions {
+  /**
+   * Allowed origin(s), or a predicate returning `true` for an allowed origin.
+   * With the default `*`, the request origin is reflected when `credentials`
+   * is enabled (browsers reject `*` together with credentials).
+   * @default '*'
+   */
+  origin?: string | string[] | ((origin: string) => boolean);
+  /** Methods advertised on preflight. @default ['GET', 'POST', 'OPTIONS'] */
+  methods?: string[];
+  /**
+   * Headers advertised on preflight. When omitted, the headers requested by
+   * the browser are echoed; if the request does not ask for any,
+   * `Authorization, Content-Type` is advertised.
+   */
+  allowedHeaders?: string[];
+  /** Response headers browser code may read. */
+  exposedHeaders?: string[];
+  /** Send `Access-Control-Allow-Credentials: true`. @default false */
+  credentials?: boolean;
+  /** Preflight cache lifetime in seconds. */
+  maxAge?: number;
+}
 
 export interface Sep10RouterOptions {
   /** Server keypair used to sign challenge transactions. Must be able to sign. */
@@ -44,6 +74,20 @@ export interface Sep10RouterOptions {
   /** Challenge validity in seconds. @default 300 */
   challengeTimeoutSeconds?: number;
   /**
+   * Extra clock-skew tolerance in seconds, forwarded to `verifyChallenge` on
+   * `POST /auth`. Widens the SDK's built-in time-bounds grace window
+   * symmetrically for clients whose clocks drift. Must be finite and
+   * non-negative. @default 0
+   */
+  clockSkewToleranceSec?: number;
+  /**
+   * Enables CORS on the `/auth` routes, including `OPTIONS` preflight handling.
+   * `true` uses permissive defaults; pass an object to restrict origins,
+   * methods or headers. Disabled by default — the `cors` package can also be
+   * mounted ahead of this router instead. @default false
+   */
+  cors?: boolean | Sep10CorsOptions;
+  /**
    * Options for the built-in {@link rateLimiter}, which guards both endpoints.
    * Pass `false` to mount the router without one.
    */
@@ -55,12 +99,13 @@ export interface Sep10RouterOptions {
   /** The JWT `iss` claim. @default `https://<first home domain>` */
   jwtIssuer?: string;
   /**
-   * Replaces the built-in JWT issuer. Called with the authenticated account
-   * after a challenge verifies successfully.
+   * Replaces the built-in JWT issuer. Called with the SEP-10 token subject
+   * (`G...`, or `G...:memo` for a shared account) after a challenge verifies
+   * successfully. The raw memo is also available in `context`.
    */
   issueToken?: (
     account: string,
-    context: { clientDomain?: string; transaction: string },
+    context: { clientDomain?: string; memo?: string; transaction: string },
   ) => string | Promise<string>;
   /**
    * Resolves the `SIGNING_KEY` published on `<clientDomain>/.well-known/stellar.toml`.
@@ -102,6 +147,70 @@ const DEFAULT_MAX_TRANSACTION_LENGTH = 8192;
 function firstString(value: unknown): string | undefined {
   const v = Array.isArray(value) ? value[0] : value;
   return typeof v === 'string' && v !== '' ? v : undefined;
+}
+
+const DEFAULT_CORS_METHODS = ['GET', 'POST', 'OPTIONS'];
+const DEFAULT_CORS_HEADERS = ['Authorization', 'Content-Type'];
+
+/**
+ * Small CORS handler for the auth routes. Handles the browser preflight
+ * (`OPTIONS /auth`) without reaching the rate limiter or the GET/POST handlers,
+ * and adds the usual response headers to real requests.
+ */
+function createCorsHandler(config: boolean | Sep10CorsOptions): RequestHandler {
+  const options = typeof config === 'object' ? config : {};
+  const allowedOrigin = options.origin ?? '*';
+  const credentials = options.credentials ?? false;
+  const methods = options.methods ?? DEFAULT_CORS_METHODS;
+
+  return (req, res, next) => {
+    const requestOrigin = req.headers.origin;
+    if (requestOrigin) {
+      let responseOrigin: string | undefined;
+      if (allowedOrigin === '*') {
+        // `*` is invalid together with credentials, so reflect the origin.
+        responseOrigin = credentials ? requestOrigin : '*';
+      } else if (typeof allowedOrigin === 'function') {
+        responseOrigin = allowedOrigin(requestOrigin) ? requestOrigin : undefined;
+      } else if (Array.isArray(allowedOrigin)) {
+        responseOrigin = allowedOrigin.includes(requestOrigin) ? requestOrigin : undefined;
+      } else {
+        responseOrigin = allowedOrigin === requestOrigin ? requestOrigin : undefined;
+      }
+
+      if (responseOrigin) {
+        res.setHeader('Access-Control-Allow-Origin', responseOrigin);
+        if (responseOrigin !== '*') res.setHeader('Vary', 'Origin');
+        if (credentials) res.setHeader('Access-Control-Allow-Credentials', 'true');
+        if (options.exposedHeaders?.length) {
+          res.setHeader('Access-Control-Expose-Headers', options.exposedHeaders.join(', '));
+        }
+      }
+    }
+
+    if (req.method !== 'OPTIONS') {
+      next();
+      return;
+    }
+
+    const requested = req.headers['access-control-request-headers'];
+    const requestedHeaders =
+      typeof requested === 'string'
+        ? requested
+            .split(',')
+            .map((header) => header.trim())
+            .filter(Boolean)
+        : [];
+    const headers =
+      options.allowedHeaders ?? (requestedHeaders.length ? requestedHeaders : DEFAULT_CORS_HEADERS);
+
+    res.setHeader('Access-Control-Allow-Methods', methods.join(', '));
+    res.setHeader('Access-Control-Allow-Headers', headers.join(', '));
+    if (options.maxAge !== undefined && Number.isFinite(options.maxAge) && options.maxAge >= 0) {
+      res.setHeader('Access-Control-Max-Age', String(Math.floor(options.maxAge)));
+    }
+    res.status(204).end();
+  };
 }
 
 /**
@@ -164,6 +273,9 @@ export function createSep10Router(options: Sep10RouterOptions): Router {
   if (!options.issueToken && !options.jwtSecret) {
     throw new Error('sep10-auth: either jwtSecret or issueToken must be provided');
   }
+  if (options.jwtSecret) {
+    assertJwtSecret(options.jwtSecret);
+  }
   if (options.jwtExpiresInSeconds !== undefined) {
     if (!Number.isInteger(options.jwtExpiresInSeconds) || options.jwtExpiresInSeconds <= 0) {
       throw new Error('sep10-auth: jwtExpiresInSeconds must be a positive integer');
@@ -202,6 +314,12 @@ export function createSep10Router(options: Sep10RouterOptions): Router {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const express = require('express') as typeof import('express');
   const router = express.Router();
+
+  if (options.cors) {
+    // Mounted first so preflights never consume rate-limit tokens or get
+    // parsed as JSON/form bodies.
+    router.use('/auth', createCorsHandler(options.cors));
+  }
 
   if (options.rateLimit !== false) {
     router.use(path, rateLimiter(options.rateLimit ?? {}));
@@ -277,6 +395,17 @@ export function createSep10Router(options: Sep10RouterOptions): Router {
         res.status(400).json(makeErrorBody('invalid "memo" query parameter', 'invalid_memo'));
         return;
       }
+      if (error instanceof MemoWithMuxedAccountError) {
+        res
+          .status(400)
+          .json(
+            makeErrorBody(
+              'invalid "memo" query parameter: a memo cannot be used with a muxed (M...) account; the mux id identifies the sub-user',
+              'memo_with_muxed_account',
+            ),
+          );
+        return;
+      }
       if (error instanceof InvalidDomainError) {
         res.status(400).json(makeErrorBody('invalid domain parameter', 'invalid_domain'));
         return;
@@ -305,6 +434,9 @@ export function createSep10Router(options: Sep10RouterOptions): Router {
         homeDomains,
         webAuthDomain: webAuthDomains,
         ...(options.accountLoader ? { accountLoader: options.accountLoader } : {}),
+        ...(options.clockSkewToleranceSec !== undefined
+          ? { clockSkewToleranceSec: options.clockSkewToleranceSec }
+          : {}),
       });
 
       if (!result.valid) {
@@ -320,8 +452,11 @@ export function createSep10Router(options: Sep10RouterOptions): Router {
         return;
       }
 
-      const token = await issueToken(result.address, {
+      // SEP-10 identifies sub-users of a shared account with `G...:memo`.
+      const subject = result.memo ? `${result.address}:${result.memo}` : result.address;
+      const token = await issueToken(subject, {
         clientDomain: result.clientDomain,
+        memo: result.memo,
         transaction,
       });
       res.json({ token });

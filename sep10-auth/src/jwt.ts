@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { createHash, createHmac, timingSafeEqual } from 'crypto';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'crypto';
 
 export interface TokenClaims {
   sub: string;
@@ -34,6 +34,28 @@ export interface IssueJwtOptions {
   clientDomain?: string;
   /** Current time in milliseconds since the epoch. Injectable for tests. */
   now?: number;
+}
+
+/**
+ * Claims carried by a compact JWT handled by {@link issueToken} and
+ * {@link verifyToken}. Extra claims are preserved by {@link introspectToken}.
+ */
+export interface TokenClaims {
+  iss?: string;
+  sub?: string;
+  iat?: number;
+  exp: number;
+  jti?: string;
+  client_domain?: string;
+  [claim: string]: unknown;
+}
+
+/** Result returned by {@link introspectToken} (RFC 7662 style). */
+export interface IntrospectionResult {
+  active: boolean;
+  sub?: string;
+  exp?: number;
+  client_domain?: string;
 }
 
 const DEFAULT_EXPIRES_IN_SECONDS = 24 * 60 * 60;
@@ -87,7 +109,7 @@ export function issueJwt(options: IssueJwtOptions): string {
     iat,
     exp: iat + expiresInSeconds,
     jti: createHash('sha256')
-      .update(options.jtiSource ?? `${options.subject}:${iat}`)
+      .update(options.jtiSource ?? randomUUID())
       .digest('hex'),
   };
   if (options.clientDomain) {

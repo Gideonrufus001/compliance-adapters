@@ -21,6 +21,7 @@
  * | `client_domain_unsupported`| 400  | router GET      | `client_domain` supplied but no resolver configured        |
  * | `invalid_client_domain`    | 400  | router GET      | `client_domain` signing key could not be resolved          |
  * | `invalid_memo`             | 400  | router GET      | `memo` parameter is not a valid numeric memo               |
+ * | `memo_with_muxed_account`  | 400  | router GET      | `memo` cannot be combined with a muxed (M...) account      |
  * | `invalid_domain`           | 400  | router GET      | A domain parameter failed bare-domain validation           |
  * | `missing_transaction`      | 400  | router POST     | Required `transaction` body parameter absent               |
  * | `transaction_too_large`    | 400  | router POST     | `transaction` XDR exceeds the configured max length        |
@@ -63,6 +64,7 @@ export type Sep10ErrorCode =
   | 'client_domain_unsupported'
   | 'invalid_client_domain'
   | 'invalid_memo'
+  | 'memo_with_muxed_account'
   | 'invalid_domain'
   // router — POST /auth
   | 'missing_transaction'

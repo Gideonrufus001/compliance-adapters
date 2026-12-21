@@ -648,4 +648,20 @@ describe('createSep10Middleware - custom token extractor (#772)', () => {
     expect(next).toHaveBeenCalledWith();
     spy.mockRestore();
   });
+
+  it('sets req.stellarMemo when the challenge includes a memo (#1217)', async () => {
+    const spy = jest
+      .spyOn(verifyModule, 'verifyChallenge')
+      .mockResolvedValue({ valid: true, address: 'GCLIENT', memo: '42' });
+    const middleware = createSep10Middleware(options);
+    const req = makeReq('Bearer abc');
+    const next = jest.fn();
+
+    await middleware(req, makeRes(), next as unknown as NextFunction);
+
+    expect(req.stellarAddress).toBe('GCLIENT');
+    expect(req.stellarMemo).toBe('42');
+    expect(next).toHaveBeenCalledWith();
+    spy.mockRestore();
+  });
 });
