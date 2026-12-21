@@ -308,11 +308,21 @@ export async function verifyRequestHeaders(
   const result = await verifyChallenge(token, options);
 
   if (!result.valid) {
+    if (result.errorCode === 'ACCOUNT_LOAD_FAILED') {
+      return {
+        ok: false,
+        error: 'invalid_token',
+        reason: 'account_load_failed',
+        wwwAuthenticate: buildWwwAuthenticate(realm, 'invalid_token'),
+        logMessage: 'sep10-auth: account loader failed during verification',
+        logContext: { errorCode: result.errorCode, error: result.error },
+      };
+    }
     return fail(
       'invalid_token',
-      result.error ?? 'invalid token',
+      'invalid_token',
       'sep10-auth: challenge verification failed',
-      { reason: result.error },
+      { errorCode: result.errorCode, error: result.error },
     );
   }
 
@@ -492,7 +502,13 @@ export function createSep10Middleware(options: Sep10MiddlewareOptions): RequestH
     if (!result.ok) {
       // Map the internal reason to a Sep10ErrorCode
       let code: import('./errors').Sep10ErrorCode;
-      if (result.reason === 'address revoked' || result.reason === 'token revoked') {
+      let status = 401;
+      let message = 'unauthorized';
+      if (result.reason === 'account_load_failed') {
+        code = 'account_load_failed';
+        status = 503;
+        message = 'account lookup unavailable';
+      } else if (result.reason === 'address revoked' || result.reason === 'token revoked') {
         code = 'token_revoked';
       } else if (result.reason === 'bearer token too large') {
         code = 'token_too_large';
@@ -510,10 +526,11 @@ export function createSep10Middleware(options: Sep10MiddlewareOptions): RequestH
         path: req.path,
       });
 
-      res
-        .status(401)
-        .set('WWW-Authenticate', result.wwwAuthenticate)
-        .json(makeErrorBody('unauthorized', code, { reason: result.reason }));
+      const response = res.status(status);
+      if (status === 401) {
+        response.set('WWW-Authenticate', result.wwwAuthenticate);
+      }
+      response.json(makeErrorBody(message, code, { reason: result.reason }));
       return;
     }
 

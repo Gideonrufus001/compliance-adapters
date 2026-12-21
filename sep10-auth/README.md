@@ -156,6 +156,16 @@ await verifyChallenge(signedXDR, {
 It must be finite and non-negative; otherwise verification fails with
 `INVALID_OPTIONS`.
 
+#### Error handling
+
+`verifyChallenge` returns stable `errorCode` values (for example
+`CHALLENGE_EXPIRED`, `WRONG_SIGNER`, `ACCOUNT_LOAD_FAILED`) and a human-readable
+`error` message for logs/diagnostics. HTTP adapters (middleware/router/Fastify)
+return stable JSON error `code`s and fixed messages to clients, and log the
+detailed verification reason server-side. Account loader transport failures are
+reported as `account_load_failed` (HTTP 503), while a missing on-ledger account
+(`accountLoader` returns `null`) is treated as a normal SEP-10 master-key case.
+
 ### SEP-45 prototype (contract accounts)
 ### `authenticateWithSep10(options)`
 

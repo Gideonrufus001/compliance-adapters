@@ -50,6 +50,7 @@ The table below lists the codes `classifyError` can emit and the typical raw mes
 | `missing_transaction` | Challenge request omitted the `transaction` parameter (or it was empty) when submitting a signed challenge. | Log the request body. Confirm the client posts the signed XDR. | Include the signed challenge envelope XDR in `transaction`. |
 | `transaction_too_large` | Signed challenge XDR exceeds the configured maximum size — often from extra operations or large memo/manage-data. | Measure the base64 XDR length. Inspect the envelope for unexpected operations. | Reduce envelope size; strip unnecessary operations. Raise the limit only if justified. |
 | `invalid_transaction` | Challenge XDR is unparseable, not a valid `TransactionEnvelope`, wrong network passphrase, wrong source account, missing/invalid time bounds, or signature verification failed. | Decode the XDR with the Stellar SDK. Verify network passphrase, source account, sequence, time bounds, and signatures against the server's `SIGNING_KEY`. | Rebuild the challenge from the server's response without modification. Sign with the correct key and network. Ensure the envelope is unmodified. |
+| `account_load_failed` | The configured account loader could not fetch the client account (e.g. Horizon outage/network error). | Check Horizon availability and the server logs for the detailed loader error. | Retry the request. This is a server-side dependency failure, not bad credentials. |
 
 ---
 
