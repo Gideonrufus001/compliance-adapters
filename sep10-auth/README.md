@@ -310,10 +310,12 @@ a short-lived session token instead — that's out of scope for this package.
 
 A Fastify plugin, imported from `sep10-auth/fastify`, that shares its
 authentication logic with `createSep10Middleware` through
-`authenticateRequest(headers, options)` and decorates `request.stellarAddress`
-(and `request.stellarClientDomain` when present). It takes the same options as
-`createSep10Middleware` plus `global`. `fastify` and `fastify-plugin` are
-optional peer dependencies.
+`authenticateRequest(headers, options)` and decorates `request.stellarAddress`,
+`request.stellarTokenId` (the verified token's `jti`), and
+`request.stellarClientDomain` when present. It takes the same options as
+`createSep10Middleware` plus `global`, including `getToken` for custom token
+extraction (for example from a cookie or header). `fastify` and
+`fastify-plugin` are optional peer dependencies.
 
 ```ts
 import Fastify from 'fastify';
