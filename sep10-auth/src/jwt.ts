@@ -5,6 +5,20 @@
 
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'crypto';
 
+export interface TokenClaims {
+  sub: string;
+  exp: number;
+  client_domain?: string;
+  jti?: string;
+}
+
+export interface IntrospectionResult {
+  active: boolean;
+  sub?: string;
+  exp?: number;
+  client_domain?: string;
+}
+
 export interface IssueJwtOptions {
   /** HMAC secret used to sign the token (HS256). */
   secret: string | Buffer;

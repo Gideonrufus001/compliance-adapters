@@ -92,6 +92,51 @@ describe('createSep10Router', () => {
         }),
       ).toThrow(/bare domain/);
     });
+
+    it('throws for a path that does not start with "/"', () => {
+      expect(() =>
+        createSep10Router({
+          serverKeypair: Keypair.random(),
+          homeDomain: HOME_DOMAIN,
+          jwtSecret: 'test-secret-that-is-at-least-32-bytes-long',
+          path: 'api/v1/webauth',
+        }),
+      ).toThrow(/path/);
+    });
+  });
+
+  describe('path option', () => {
+    it('serves both endpoints on a custom path and not on /auth', async () => {
+      const serverKeypair = Keypair.random();
+      const app = express();
+      app.use(
+        createSep10Router({
+          serverKeypair,
+          homeDomain: HOME_DOMAIN,
+          networkPassphrase: Networks.TESTNET,
+          jwtSecret: 'test-secret-that-is-at-least-32-bytes-long',
+          path: '/api/v1/webauth',
+        }),
+      );
+      const client = Keypair.random();
+
+      const challengeRes = await request(app)
+        .get('/api/v1/webauth')
+        .query({ account: client.publicKey() });
+      expect(challengeRes.status).toBe(200);
+
+      const tx = new Transaction(
+        challengeRes.body.transaction,
+        challengeRes.body.network_passphrase,
+      );
+      tx.sign(client);
+      const tokenRes = await request(app).post('/api/v1/webauth').send({ transaction: tx.toXDR() });
+      expect(tokenRes.status).toBe(200);
+      expect(typeof tokenRes.body.token).toBe('string');
+
+      const oldPathRes = await request(app).get('/auth').query({ account: client.publicKey() });
+      expect(oldPathRes.status).toBe(404);
+    });
   });
 
   describe('GET /auth', () => {

@@ -12,11 +12,13 @@ import {
   assertSep10MiddlewareOptions,
   verifyRequestHeaders,
 } from './middleware';
-import { makeErrorBody, Sep10ErrorCode } from './errors';
+import { getErrorStatus, makeErrorBody } from './errors';
 
 declare module 'fastify' {
   interface FastifyRequest {
     stellarAddress?: string;
+    /** Identifier (`jti`) of the verified token; use with `RevocationStore.revokeToken`. */
+    stellarTokenId?: string;
     /** Wallet client domain from the verified challenge, when present. */
     stellarClientDomain?: string;
     /** Memo from the verified challenge, when present (shared accounts). */
@@ -28,7 +30,12 @@ declare module 'fastify' {
   }
 }
 
-export interface Sep10FastifyOptions extends Sep10MiddlewareOptions {
+export interface Sep10FastifyOptions extends Omit<Sep10MiddlewareOptions, 'getToken'> {
+  /**
+   * Custom token extractor, e.g. to read the token from a cookie or header
+   * instead of `Authorization: Bearer`. Receives the Fastify request.
+   */
+  getToken?: (request: FastifyRequest) => string | undefined;
   /**
    * Authenticate every route in the scope the plugin is registered in, the
    * counterpart of `app.use(createSep10Middleware(...))` in Express. Set to
@@ -98,18 +105,28 @@ export interface Sep10FastifyOptions extends Sep10MiddlewareOptions {
 export const sep10Plugin: FastifyPluginAsync<Sep10FastifyOptions> = fp(
   async (fastify: FastifyInstance, options: Sep10FastifyOptions) => {
     const logger = options.logger ?? noopLogger;
-    assertSep10MiddlewareOptions(options);
+    const { getToken, ...coreOptions } = options;
+    assertSep10MiddlewareOptions(coreOptions);
 
     fastify.decorateRequest('stellarAddress', undefined);
+    fastify.decorateRequest('stellarTokenId', undefined);
     fastify.decorateRequest('stellarClientDomain', undefined);
     fastify.decorateRequest('stellarMemo', undefined);
 
     const authenticate = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
-      let result = await verifyRequestHeaders(request.headers, options);
+      let result = getToken
+        ? await verifyRequestHeaders(
+            (() => {
+              const token = getToken(request);
+              return token ? { authorization: `Bearer ${token}` } : {};
+            })(),
+            coreOptions,
+          )
+        : await verifyRequestHeaders(request.headers, coreOptions);
 
-      if (result.ok && options.revocationStore) {
+      if (result.ok && coreOptions.revocationStore) {
         try {
-          result = await applyRevocationStore(result, options);
+          result = await applyRevocationStore(result, coreOptions);
         } catch (error) {
           logger.error('sep10-auth: revocation store lookup failed', error);
           throw error;
@@ -123,31 +140,15 @@ export const sep10Plugin: FastifyPluginAsync<Sep10FastifyOptions> = fp(
           path: request.url,
         });
 
-        // Map the internal reason to a Sep10ErrorCode
-        let code: Sep10ErrorCode;
-        let status = 401;
-        let message = 'unauthorized';
-        if (result.reason === 'account_load_failed') {
-          code = 'account_load_failed';
-          status = 503;
-          message = 'account lookup unavailable';
-        } else if (result.reason === 'address revoked' || result.reason === 'token revoked') {
-          code = 'token_revoked';
-        } else if (result.reason === 'bearer token too large') {
-          code = 'token_too_large';
-        } else if (result.reason === 'malformed bearer token') {
-          code = 'malformed_token';
-        } else if (result.error === 'invalid_request') {
-          code = 'missing_token';
-        } else {
-          code = 'invalid_token';
-        }
+        const status = getErrorStatus(result.code);
+        const message =
+          result.code === 'account_load_failed' ? 'account lookup unavailable' : 'unauthorized';
 
         const response = reply.code(status);
         if (status === 401) {
           response.header('WWW-Authenticate', result.wwwAuthenticate);
         }
-        response.send(makeErrorBody(message, code, { reason: result.reason }));
+        response.send(makeErrorBody(message, result.code, { reason: result.reason }));
         return;
       }
 
@@ -156,6 +157,7 @@ export const sep10Plugin: FastifyPluginAsync<Sep10FastifyOptions> = fp(
         path: request.url,
       });
       request.stellarAddress = result.address;
+      request.stellarTokenId = result.jti;
       request.stellarClientDomain = result.clientDomain;
       request.stellarMemo = result.memo;
     };

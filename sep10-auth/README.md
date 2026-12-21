@@ -344,10 +344,11 @@ adapter, including the `WWW-Authenticate` header.
 An Express `Router` implementing the SEP-10 endpoints, guarded by the built-in
 `rateLimiter`:
 
-- `GET /auth?account=...&home_domain=...&client_domain=...&memo=...` responds
+- `GET <path>?account=...&home_domain=...&client_domain=...&memo=...` responds
   `{ "transaction": "...", "network_passphrase": "..." }`.
-- `POST /auth` with `{ "transaction": "<signed XDR>" }` (JSON or form-encoded)
-  responds `{ "token": "<jwt>" }`.
+- `POST <path>` with `{ "transaction": "<signed XDR>" }` (JSON or form-encoded)
+  responds `{ "token": "<jwt>" }`. `<path>` defaults to `/auth` and is set with
+  the `path` option.
 
 Failures respond `{ "error": "<message>" }` with `400` (invalid request or
 challenge) or `429` (rate limited).
@@ -384,6 +385,7 @@ app.use(
 | `serverKeypair` | *(required)* | Keypair that signs challenge transactions. |
 | `homeDomain` | *(required)* | Home domain(s). The first is the default when `home_domain` is omitted. |
 | `webAuthDomain` | first home domain | Web-auth domain(s) embedded in challenges. |
+| `path` | `/auth` | Mount path for both SEP-10 endpoints. Set this when `WEB_AUTH_ENDPOINT` uses a different path. |
 | `networkPassphrase` | `Networks.TESTNET` | Stellar network passphrase. |
 | `challengeTimeoutSeconds` | `300` | Challenge lifetime. |
 | `clockSkewToleranceSec` | `0` | Extra clock-skew tolerance forwarded to `verifyChallenge` when exchanging a token (`minTime - tolerance`, `maxTime + tolerance`). Must be finite and non-negative. |

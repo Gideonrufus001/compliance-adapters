@@ -63,6 +63,12 @@ export interface Sep10RouterOptions {
   homeDomain: string | string[];
   /** Web-auth domain(s) embedded in challenges. @default the first home domain */
   webAuthDomain?: string | string[];
+  /**
+   * Mount path for both SEP-10 endpoints. Set this when the anchor publishes a
+   * custom `WEB_AUTH_ENDPOINT` (for example `/api/v1/webauth`).
+   * @default '/auth'
+   */
+  path?: string;
   /** @default Networks.TESTNET */
   networkPassphrase?: string;
   /** Challenge validity in seconds. @default 300 */
@@ -210,10 +216,10 @@ function createCorsHandler(config: boolean | Sep10CorsOptions): RequestHandler {
 /**
  * Creates an Express Router implementing the two SEP-10 endpoints:
  *
- * - `GET /auth?account=...&home_domain=...&client_domain=...&memo=...`
+ * - `GET <path>?account=...&home_domain=...&client_domain=...&memo=...`
  *   responds `{ transaction, network_passphrase }`.
- * - `POST /auth` with `{ transaction }` (JSON or form-encoded) responds
- *   `{ token }`.
+ * - `POST <path>` with `{ transaction }` (JSON or form-encoded) responds
+ *   `{ token }`. `<path>` defaults to `/auth` and is set with the `path` option.
  *
  * Failures respond with `{ error: "<message>" }` as SEP-10 requires: `400` for
  * invalid requests and challenges, `429` from the rate limiter.
@@ -279,6 +285,10 @@ export function createSep10Router(options: Sep10RouterOptions): Router {
   warnIfDefaultNetworkPassphrase(options.networkPassphrase, 'createSep10Router', logger);
   const networkPassphrase = options.networkPassphrase ?? Networks.TESTNET;
   const maxTransactionLength = options.maxTransactionLength ?? DEFAULT_MAX_TRANSACTION_LENGTH;
+  const path = options.path ?? '/auth';
+  if (typeof path !== 'string' || !path.startsWith('/')) {
+    throw new Error('sep10-auth: path must be an absolute path starting with "/"');
+  }
   // Cache the configured resolver so repeated challenges for the same wallet
   // do not refetch its stellar.toml on every GET /auth (#993).
   const resolveClientSigningKey = options.resolveClientSigningKey
@@ -312,11 +322,11 @@ export function createSep10Router(options: Sep10RouterOptions): Router {
   }
 
   if (options.rateLimit !== false) {
-    router.use('/auth', rateLimiter(options.rateLimit ?? {}));
+    router.use(path, rateLimiter(options.rateLimit ?? {}));
   }
-  router.use('/auth', express.json(), express.urlencoded({ extended: false }));
+  router.use(path, express.json(), express.urlencoded({ extended: false }));
 
-  router.get('/auth', async (req, res, next) => {
+  router.get(path, async (req, res, next) => {
     try {
       const account = firstString(req.query.account);
       if (!account) {
@@ -404,7 +414,7 @@ export function createSep10Router(options: Sep10RouterOptions): Router {
     }
   });
 
-  router.post('/auth', async (req, res, next) => {
+  router.post(path, async (req, res, next) => {
     try {
       const transaction = firstString(req.body?.transaction);
       if (!transaction) {
