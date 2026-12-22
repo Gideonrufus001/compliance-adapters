@@ -223,4 +223,125 @@ describe('createSemaphore', () => {
       semaphore.acquire({ signal: AbortSignal.abort() }),
     ).rejects.toBeDefined();
   });
+
+  describe('metrics hooks', () => {
+    it('reports queue depth on enqueue, dequeue, timeout and abort', async () => {
+      const depths: number[] = [];
+      const semaphore = createSemaphore(1, {
+        onQueueDepthChange: (depth) => depths.push(depth),
+      });
+
+      const release = await semaphore.acquire();
+      // No queue activity yet for an immediate grant.
+      expect(depths).toEqual([]);
+
+      // Enqueue two waiters.
+      const waiterA = semaphore.acquire();
+      const waiterB = semaphore.acquire();
+      expect(depths).toEqual([1, 2]);
+
+      // Releasing grants the first waiter, dequeuing it.
+      release();
+      const releaseA = await waiterA;
+      expect(depths).toEqual([1, 2, 1]);
+
+      // A timed-out waiter is removed from the queue.
+      const doomed = semaphore.acquire({ timeoutMs: 10 });
+      const doomedAssertion = expect(doomed).rejects.toBeInstanceOf(
+        SemaphoreTimeoutError,
+      );
+      expect(depths).toEqual([1, 2, 1, 2]);
+      await jest.advanceTimersByTimeAsync(20);
+      await doomedAssertion;
+      expect(depths).toEqual([1, 2, 1, 2, 1]);
+
+      // An aborted waiter is removed from the queue.
+      const controller = new AbortController();
+      const aborted = semaphore.acquire({ signal: controller.signal });
+      const abortedAssertion = expect(aborted).rejects.toBeDefined();
+      expect(depths).toEqual([1, 2, 1, 2, 1, 2]);
+      controller.abort();
+      await abortedAssertion;
+      expect(depths).toEqual([1, 2, 1, 2, 1, 2, 1]);
+
+      // Drain the remaining waiter.
+      releaseA();
+      const releaseB = await waiterB;
+      expect(depths).toEqual([1, 2, 1, 2, 1, 2, 1, 0]);
+      releaseB();
+    });
+
+    it('reports wait time in milliseconds between request and grant', async () => {
+      const waitTimes: number[] = [];
+      const semaphore = createSemaphore(1, {
+        onWaitTime: (ms) => waitTimes.push(ms),
+      });
+
+      const release = await semaphore.acquire();
+      // Immediate acquisition should report ~0ms wait.
+      expect(waitTimes).toEqual([0]);
+
+      const waiter = semaphore.acquire();
+      await jest.advanceTimersByTimeAsync(75);
+      release();
+      const releaseWaiter = await waiter;
+
+      expect(waitTimes).toHaveLength(2);
+      expect(waitTimes[1]).toBe(75);
+
+      releaseWaiter();
+    });
+
+    it('does not report wait time for waiters that time out or abort', async () => {
+      const waitTimes: number[] = [];
+      const semaphore = createSemaphore(1, {
+        onWaitTime: (ms) => waitTimes.push(ms),
+      });
+
+      const release = await semaphore.acquire();
+      expect(waitTimes).toEqual([0]);
+
+      const doomed = semaphore.acquire({ timeoutMs: 10 });
+      const doomedAssertion = expect(doomed).rejects.toBeInstanceOf(
+        SemaphoreTimeoutError,
+      );
+      await jest.advanceTimersByTimeAsync(20);
+      await doomedAssertion;
+
+      const controller = new AbortController();
+      const aborted = semaphore.acquire({ signal: controller.signal });
+      const abortedAssertion = expect(aborted).rejects.toBeDefined();
+      controller.abort();
+      await abortedAssertion;
+
+      expect(waitTimes).toEqual([0]);
+      release();
+    });
+
+    it('works without any hooks provided', async () => {
+      const semaphore = createSemaphore(1);
+      const release = await semaphore.acquire();
+      const waiter = semaphore.acquire();
+      release();
+      const releaseWaiter = await waiter;
+      releaseWaiter();
+    });
+
+    it('tolerates a throwing hook without breaking acquisition', async () => {
+      const semaphore = createSemaphore(1, {
+        onQueueDepthChange: () => {
+          throw new Error('metrics backend down');
+        },
+        onWaitTime: () => {
+          throw new Error('metrics backend down');
+        },
+      });
+
+      const release = await semaphore.acquire();
+      const waiter = semaphore.acquire();
+      release();
+      const releaseWaiter = await waiter;
+      releaseWaiter();
+    });
+  });
 });
