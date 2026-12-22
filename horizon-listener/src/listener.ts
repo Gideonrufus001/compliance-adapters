@@ -3,7 +3,12 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { CursorOutOfRangeError, type EventSource, type RawContractEvent } from './eventSource';
+import {
+  CursorOutOfRangeError,
+  StartLedgerInFutureError,
+  type EventSource,
+  type RawContractEvent,
+} from './eventSource';
 import { computeBackoffDelayMs, type BackoffOptions } from '@compliance-adapters/backoff';
 import { type AnyMetricsRegistry, NoopMetricsRegistry } from './metrics';
 import { type AnyTracer, NoopTracer, type TracingContext } from './tracing';
@@ -61,7 +66,8 @@ export interface HorizonListenerOptions {
   // When set, the listener pages through all historical events from this ledger
   // before entering normal live polling. Each page is consumed immediately
   // (without sleeping pollIntervalMs between pages); the listener only switches
-  // to interval-based polling once a page returns zero events.
+  // to interval-based polling once the returned cursor has reached
+  // `latestLedger` (an empty page alone does not mean backfill is complete).
   startLedger?: number;
   // 'poll' (default): fixed-interval polling, always sleeps pollIntervalMs
   // between each call regardless of whether events were returned.
@@ -109,6 +115,10 @@ export interface HorizonListenerOptions {
    * - `'fail'` (default): stop and reject `start()` with the typed error.
    * - `'skipToOldest'`: log the gap size and resume from the oldest available
    *   ledger (requires an event source implementing `resetToLedger`).
+   *
+   * This option only applies to pruned history (a cursor below the oldest
+   * available ledger). A `startLedger` ahead of the network
+   * ({@link StartLedgerInFutureError}) always fails, regardless of this setting.
    */
   onGap?: 'fail' | 'skipToOldest';
   /**
@@ -139,6 +149,17 @@ export interface StartOptions {
 // Below this, polling a remote Soroban RPC is almost certainly a misconfiguration
 // (e.g. `50` typed instead of `5000`) and risks provider rate-limiting.
 export const MIN_RECOMMENDED_POLL_INTERVAL_MS = 250;
+
+// Soroban RPC cursors are typically "<ledger>-<index>" (or a bare ledger
+// number). Returns the ledger position encoded in the cursor, or undefined
+// when the cursor is opaque.
+function parseCursorLedger(cursor: string | undefined): number | undefined {
+  if (!cursor) return undefined;
+  const match = /^(\d+)(?:-|$)/.exec(cursor.trim());
+  if (!match) return undefined;
+  const ledger = Number(match[1]);
+  return Number.isFinite(ledger) ? ledger : undefined;
+}
 
 const defaultSleep = (ms: number, signal?: AbortSignal): Promise<void> =>
   new Promise((resolve, reject) => {
@@ -243,6 +264,7 @@ export class HorizonListener {
    * @throws {Error} When max retries are exceeded for consecutive polling failures.
    * This is an unrecoverable error that indicates the listener cannot continue.
    * @throws {CursorOutOfRangeError} When the cursor points at pruned history and `onGap` is `'fail'`.
+   * @throws {StartLedgerInFutureError} When `startLedger` is ahead of the network's latest ledger.
    *
    * Pass `{ signal }` to stop the listener via an AbortController; the returned
    * promise resolves once the loop has wound down. An already-aborted signal
@@ -387,6 +409,16 @@ export class HorizonListener {
         pollSpan.setAttribute('poll.attempt', this.attempt);
         pollSpan.end('error', err instanceof Error ? err : new Error(String(err)));
 
+        if (err instanceof StartLedgerInFutureError) {
+          this.running = false;
+          this.logger.error(
+            `horizon-listener: startLedger ${err.requested} is ahead of the network's latest ` +
+              `ledger ${err.latestLedger}; refusing to replay history`,
+            err,
+          );
+          throw err;
+        }
+
         if (err instanceof CursorOutOfRangeError) {
           if (
             this.onGap === 'skipToOldest' &&
@@ -490,17 +522,23 @@ export class HorizonListener {
         await this.cursorStore.save(this.cursor);
       }
 
-      if (response.latestLedger != null) {
-        // An empty page means we have caught up to the chain head.
-        const processed = response.events.length
-          ? response.events[response.events.length - 1].ledger
-          : response.latestLedger;
-        this.metrics.setLedgerLag(Math.max(0, response.latestLedger - processed));
+      // Position of the returned cursor, used both for the lag metric and to
+      // decide whether backfill has actually reached the chain head. An empty
+      // page can still carry an advanced cursor while more ledgers remain, so
+      // page emptiness alone must not end backfill.
+      const cursorLedger = this.resolveCursorLedger(response);
+      const caughtUp =
+        response.latestLedger == null ||
+        cursorLedger == null ||
+        cursorLedger >= response.latestLedger;
+
+      if (response.latestLedger != null && cursorLedger != null) {
+        this.metrics.setLedgerLag(Math.max(0, response.latestLedger - cursorLedger));
       }
       this.logger.debug('horizon-listener: cursor advanced', this.cursor);
 
       if (this.backfilling) {
-        if (response.events.length === 0) {
+        if (caughtUp) {
           this.backfilling = false;
           this.logger.info('horizon-listener: backfill complete, switching to live polling');
         } else {
@@ -536,6 +574,20 @@ export class HorizonListener {
         this.sleepAbortController = undefined;
       }
     }
+  }
+
+  // Determines the ledger position represented by a getEvents response.
+  // Prefers the ledger encoded in the returned cursor (which advances even on
+  // empty pages), falling back to the last event's ledger when the cursor is
+  // opaque.
+  private resolveCursorLedger(response: {
+    events: RawContractEvent[];
+    nextCursor: string;
+  }): number | undefined {
+    const fromCursor = parseCursorLedger(response.nextCursor);
+    if (fromCursor != null) return fromCursor;
+    const lastEvent = response.events[response.events.length - 1];
+    return lastEvent?.ledger;
   }
 
   // Processes a page of events. Events with the same ordering key run in

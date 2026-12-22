@@ -33,18 +33,58 @@ export class CursorOutOfRangeError extends Error {
   }
 }
 
+/**
+ * Raised when the requested `startLedger` (or cursor ledger) is ahead of the
+ * latest ledger known to the RPC node. This is a configuration error, not a
+ * retention gap: retrying or skipping to `oldestAvailable` would replay the
+ * whole retention window, so the listener fails fast instead.
+ */
+export class StartLedgerAheadOfNetworkError extends Error {
+  readonly requested: string | number | undefined;
+  readonly latestLedger: number | undefined;
+
+  constructor(
+    requested: string | number | undefined,
+    latestLedger: number | undefined,
+    cause?: unknown,
+  ) {
+    super(
+      `horizon-listener: requested ${requested ?? 'position'} is ahead of the network` +
+        (latestLedger != null ? ` (latest ledger: ${latestLedger})` : ''),
+    );
+    this.name = 'StartLedgerAheadOfNetworkError';
+    this.requested = requested;
+    this.latestLedger = latestLedger;
+    if (cause !== undefined) (this as { cause?: unknown }).cause = cause;
+  }
+}
+
 const OUT_OF_RANGE_PATTERN =
   /out of range|ledger range|outside (of )?the (retention|ledger)|pruned|older than the oldest/i;
 
 /**
- * Converts a Soroban RPC "out of range" error into a {@link CursorOutOfRangeError};
- * returns undefined for any other error.
+ * Extracts the ledger sequence encoded in a cursor (`<ledger>-<index>`), if any.
+ */
+function ledgerFromCursor(cursor: string | number | undefined): number | undefined {
+  if (typeof cursor === 'number') return cursor;
+  if (typeof cursor !== 'string') return undefined;
+  const match = /^(\d+)-/.exec(cursor);
+  return match ? Number(match[1]) : undefined;
+}
+
+/**
+ * Converts a Soroban RPC "out of range" error into a
+ * {@link CursorOutOfRangeError} (cursor/startLedger too old) or a
+ * {@link StartLedgerAheadOfNetworkError} (requested ledger above the latest
+ * ledger in the RPC's reported range); returns undefined for any other error.
  */
 export function toCursorOutOfRangeError(
   err: unknown,
   requested: string | number | undefined,
-): CursorOutOfRangeError | undefined {
-  if (err instanceof CursorOutOfRangeError) return err;
+): CursorOutOfRangeError | StartLedgerAheadOfNetworkError | undefined {
+  if (err instanceof CursorOutOfRangeError || err instanceof StartLedgerAheadOfNetworkError) {
+    return err;
+  }
   const e = err as {
     message?: unknown;
     code?: unknown;
@@ -53,7 +93,13 @@ export function toCursorOutOfRangeError(
   const message = String(e?.response?.data?.error?.message ?? e?.message ?? err ?? '');
   if (!OUT_OF_RANGE_PATTERN.test(message)) return undefined;
   const range = /(\d+)\s*-\s*(\d+)/.exec(message);
-  return new CursorOutOfRangeError(requested, range ? Number(range[1]) : undefined, err);
+  const oldest = range ? Number(range[1]) : undefined;
+  const latest = range ? Number(range[2]) : undefined;
+  const requestedLedger = ledgerFromCursor(requested);
+  if (latest != null && requestedLedger != null && requestedLedger > latest) {
+    return new StartLedgerAheadOfNetworkError(requested, latest, err);
+  }
+  return new CursorOutOfRangeError(requested, oldest, err);
 }
 
 /**
@@ -205,6 +251,12 @@ export interface RpcEventSourceOptions {
    * `diagnostic`, or `all` (no type restriction).
    */
   eventType?: RpcEventType;
+  /**
+   * Page size sent as `pagination.limit` on every getEvents request. Must be
+   * an integer between 1 and 10000 (the range Soroban RPC accepts). Left
+   * undefined, the RPC default is used.
+   */
+  limit?: number;
 }
 
 export type RpcEventType = 'contract' | 'system' | 'diagnostic' | 'all';
@@ -283,6 +335,26 @@ export class RpcEventSource implements EventSource {
         'horizon-listener: RpcEventSource requires at least one contract ID (contractIds array cannot be empty)',
       );
     }
+    if (options.contractIds.length > MAX_CONTRACT_IDS) {
+      throw new Error(
+        `horizon-listener: RpcEventSource supports at most ${MAX_CONTRACT_IDS} contract IDs ` +
+          `(${MAX_FILTERS_PER_REQUEST} filters x ${MAX_CONTRACT_IDS_PER_FILTER} contract IDs per filter); ` +
+          `received ${options.contractIds.length}. Split the listener across multiple instances.`,
+      );
+    }
+    if (options.limit !== undefined) {
+      if (
+        typeof options.limit !== 'number' ||
+        !Number.isInteger(options.limit) ||
+        options.limit < MIN_PAGE_LIMIT ||
+        options.limit > MAX_PAGE_LIMIT
+      ) {
+        throw new Error(
+          `horizon-listener: RpcEventSource invalid limit "${String(options.limit)}" ` +
+            `(expected an integer between ${MIN_PAGE_LIMIT} and ${MAX_PAGE_LIMIT})`,
+        );
+      }
+    }
     if (options.topics !== undefined) {
       if (!Array.isArray(options.topics)) {
         throw new Error(
@@ -313,9 +385,11 @@ export class RpcEventSource implements EventSource {
   }
 
   /**
-   * Builds the `filters` array sent with every getEvents request.
+   * Builds the `filters` array sent with every getEvents request. Contract IDs
+   * are chunked into groups of at most 5, one filter per group (Soroban RPC
+   * accepts at most 5 contract IDs per filter and 5 filters per request).
    *
-   * @returns A single-element array describing the contract IDs, event type,
+   * @returns One filter per chunk of contract IDs, each carrying the event type
    *   and (if configured) topic filters.
    *
    * @example
@@ -331,12 +405,18 @@ export class RpcEventSource implements EventSource {
    */
   buildFilters(): Record<string, unknown>[] {
     const eventType = this.options.eventType ?? 'contract';
-    const filter: Record<string, unknown> = { contractIds: this.options.contractIds };
-    if (eventType !== 'all') filter.type = eventType;
-    if (this.options.topics && this.options.topics.length > 0) {
-      filter.topics = this.options.topics;
+    const filters: Record<string, unknown>[] = [];
+    for (let i = 0; i < this.options.contractIds.length; i += MAX_CONTRACT_IDS_PER_FILTER) {
+      const filter: Record<string, unknown> = {
+        contractIds: this.options.contractIds.slice(i, i + MAX_CONTRACT_IDS_PER_FILTER),
+      };
+      if (eventType !== 'all') filter.type = eventType;
+      if (this.options.topics && this.options.topics.length > 0) {
+        filter.topics = this.options.topics;
+      }
+      filters.push(filter);
     }
-    return [filter];
+    return filters;
   }
 
   /** The RPC endpoint currently in use (changes on failover). */
@@ -453,15 +533,19 @@ export class RpcEventSource implements EventSource {
 
     const server = this.getServer();
 
+    const pagination =
+      this.options.limit !== undefined ? { pagination: { limit: this.options.limit } } : {};
     const request = (
       cursor
         ? {
             cursor,
             filters: this.buildFilters(),
+            ...pagination,
           }
         : {
             startLedger: this.startLedger,
             filters: this.buildFilters(),
+            ...pagination,
           }
     ) as GetEventsRequest;
 
@@ -528,6 +612,11 @@ export class RpcEventSource implements EventSource {
       };
     });
 
+    // Always surface the cursor returned by the RPC, including on empty pages:
+    // the node may advance the cursor past ledgers that held no matching events
+    // while more ledgers remain, so the listener must compare the cursor
+    // position against `latestLedger` rather than treating an empty page as
+    // caught up.
     const responseCursor = (response as unknown as { cursor?: string }).cursor;
     const nextCursor =
       responseCursor ?? (events.length > 0 ? events[events.length - 1].id : (cursor ?? ''));

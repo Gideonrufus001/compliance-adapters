@@ -42,6 +42,7 @@ Example:
 | `client_domain_unsupported` | 400  | router `GET`    | `client_domain` supplied but no resolver was configured                 |
 | `invalid_client_domain`     | 400  | router `GET`    | `client_domain` TOML signing key could not be resolved                  |
 | `invalid_memo`              | 400  | router `GET`    | `memo` is not a valid numeric memo                                      |
+| `memo_with_muxed_account`   | 400  | router `GET`    | `memo` was supplied together with a muxed (`M...`) client account       |
 | `invalid_domain`            | 400  | router `GET`    | A domain parameter failed bare-domain validation                        |
 | `missing_transaction`       | 400  | router `POST`   | Required `transaction` body field is absent                             |
 | `transaction_too_large`     | 400  | router `POST`   | `transaction` XDR exceeds the configured `maxTransactionLength`         |

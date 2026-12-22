@@ -1,0 +1,309 @@
+# Copyright (c) 2026 stellar-compliance-kit
+# SPDX-License-Identifier: MIT
+openapi: 3.1.0
+info:
+  title: SEP-10 Authentication API
+  version: 1.0.0
+  description: >-
+    Machine-readable description of the routes exposed by
+    `createSep10Router` (challenge generation and token exchange) and
+    `createIntrospectionRouter` (token introspection). Error responses use
+    the standardized `{ error, code, details? }` body.
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: https://auth.example.org
+    description: Replace with the authentication server's deployment URL.
+# SEP-10 endpoints are public; the introspection operation declares its own
+# shared-secret security scheme below.
+security: []
+tags:
+  - name: Auth
+    description: SEP-10 challenge generation and token exchange.
+  - name: Introspection
+    description: RFC 7662-style token introspection for resource servers.
+paths:
+  /auth:
+    get:
+      operationId: getSep10Challenge
+      summary: Request a SEP-10 challenge
+      description: >-
+        Builds a challenge transaction for the requested Stellar account. A
+        `memo` may be supplied with a classic `G...` account; SEP-10 then
+        identifies the sub-user as `G...:memo` in the issued token. A memo
+        combined with a muxed `M...` account is rejected with HTTP 400.
+      tags:
+        - Auth
+      parameters:
+        - name: account
+          in: query
+          required: true
+          description: Client Stellar account, either `G...` or muxed `M...`.
+          schema:
+            type: string
+        - name: home_domain
+          in: query
+          required: false
+          description: >-
+            Home domain to authenticate for; must be one of the server's
+            configured domains. Defaults to the first configured domain.
+          schema:
+            type: string
+        - name: client_domain
+          in: query
+          required: false
+          description: >-
+            Wallet client domain for the SEP-10 client-domain flow. Requires a
+            signing-key resolver to be configured on the router.
+          schema:
+            type: string
+        - name: memo
+          in: query
+          required: false
+          description: >-
+            Numeric 64-bit memo tying the challenge to one user of a shared
+            account. Cannot be combined with a muxed `M...` account.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Challenge transaction and network passphrase.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChallengeResponse'
+        '400':
+          description: Invalid request parameter.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Sep10ErrorBody'
+                  - type: object
+                    properties:
+                      code:
+                        type: string
+                        enum:
+                          - missing_account
+                          - invalid_account
+                          - invalid_home_domain
+                          - client_domain_unsupported
+                          - invalid_client_domain
+                          - invalid_memo
+                          - memo_with_muxed_account
+                          - invalid_domain
+        '429':
+          description: Too many requests.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Sep10ErrorBody'
+    post:
+      operationId: exchangeSep10Challenge
+      summary: Exchange a signed SEP-10 challenge for a token
+      description: >-
+        Verifies the client-signed challenge and returns a JWT whose `sub`
+        claim is `G...` or, when the challenge carried a memo, `G...:memo`.
+        Accepts JSON or `application/x-www-form-urlencoded` bodies.
+      tags:
+        - Auth
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TokenRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/TokenRequest'
+      responses:
+        '200':
+          description: Signed session token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenResponse'
+        '400':
+          description: Missing, oversized or invalid challenge transaction.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Sep10ErrorBody'
+                  - type: object
+                    properties:
+                      code:
+                        type: string
+                        enum:
+                          - missing_transaction
+                          - transaction_too_large
+                          - invalid_transaction
+        '429':
+          description: Too many requests.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Sep10ErrorBody'
+        '503':
+          description: Account lookup unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Sep10ErrorBody'
+    options:
+      operationId: preflightSep10Auth
+      summary: CORS preflight for the auth endpoint
+      description: >-
+        Answered with 204 when the router's `cors` option is enabled. Without
+        that option, mount the `cors` package ahead of the router to provide
+        the same headers.
+      tags:
+        - Auth
+      parameters:
+        - name: Origin
+          in: header
+          required: true
+          description: Origin of the browser wallet making the request.
+          schema:
+            type: string
+        - name: Access-Control-Request-Method
+          in: header
+          required: true
+          description: Method the browser intends to use (GET or POST).
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Preflight accepted; no response body.
+          headers:
+            Access-Control-Allow-Origin:
+              description: Allowed origin, or `*` when credentials are not used.
+              schema:
+                type: string
+            Access-Control-Allow-Methods:
+              description: Methods the browser may use.
+              schema:
+                type: string
+            Access-Control-Allow-Headers:
+              description: Headers the browser may send.
+              schema:
+                type: string
+            Access-Control-Max-Age:
+              description: Preflight cache lifetime in seconds, when configured.
+              schema:
+                type: integer
+  /introspect:
+    post:
+      operationId: introspectSep10Token
+      summary: Introspect a SEP-10 token
+      description: >-
+        Returns whether a token is active and not revoked. Inactive tokens
+        only ever return `{ "active": false }`. Callers must present the
+        shared introspection secret as a Bearer token or `X-Introspect-Secret`
+        header.
+      tags:
+        - Introspection
+      security:
+        - introspectionSecret: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - token
+              properties:
+                token:
+                  type: string
+                  description: JWT to introspect.
+      responses:
+        '200':
+          description: Introspection result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IntrospectionResponse'
+        '401':
+          description: Missing or incorrect introspection secret.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - error
+                properties:
+                  error:
+                    type: string
+                    const: unauthorized
+components:
+  securitySchemes:
+    introspectionSecret:
+      type: http
+      scheme: bearer
+      description: >-
+        Shared secret for resource servers, sent as `Bearer <secret>` or in
+        the `X-Introspect-Secret` header.
+  schemas:
+    ChallengeResponse:
+      type: object
+      required:
+        - transaction
+        - network_passphrase
+      properties:
+        transaction:
+          type: string
+          description: Base64-encoded SEP-10 challenge XDR for the client to sign.
+        network_passphrase:
+          type: string
+          description: Stellar network passphrase the challenge was built for.
+    TokenRequest:
+      type: object
+      required:
+        - transaction
+      properties:
+        transaction:
+          type: string
+          description: Signed SEP-10 challenge XDR returned by `GET /auth`.
+    TokenResponse:
+      type: object
+      required:
+        - token
+      properties:
+        token:
+          type: string
+          description: Signed HS256 JWT for subsequent authenticated requests.
+    IntrospectionResponse:
+      type: object
+      required:
+        - active
+      properties:
+        active:
+          type: boolean
+          description: Whether the token is valid and not revoked.
+        sub:
+          type: string
+          description: Token subject, `G...` or `G...:memo`.
+        exp:
+          type: integer
+          description: Expiry time as a Unix timestamp in seconds.
+        client_domain:
+          type: string
+          description: Wallet client domain claim, when present.
+    Sep10ErrorBody:
+      type: object
+      required:
+        - error
+        - code
+      properties:
+        error:
+          type: string
+          description: Human-readable message; use `code` for programmatic handling.
+        code:
+          type: string
+          description: Stable machine-readable error code.
+        details:
+          type: object
+          description: Optional code-specific context.
+          additionalProperties: true

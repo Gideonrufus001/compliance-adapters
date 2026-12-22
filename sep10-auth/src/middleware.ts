@@ -9,7 +9,7 @@ import { type Logger, noopLogger } from '@compliance-adapters/logger';
 import { verifyChallenge, VerifyChallengeOptions } from './verify';
 import { RevocationStore } from './revocation';
 import { assertBareDomain } from './challenge';
-import { makeErrorBody } from './errors';
+import { getErrorStatus, makeErrorBody, type Sep10ErrorCode } from './errors';
 
 declare global {
   namespace Express {
@@ -19,6 +19,8 @@ declare global {
       stellarTokenId?: string;
       /** Wallet client domain from the verified challenge, when present. */
       stellarClientDomain?: string;
+      /** Memo from the verified challenge, when present (shared accounts). */
+      stellarMemo?: string;
     }
   }
 }
@@ -39,7 +41,9 @@ declare global {
  * }
  * ```
  */
-export type ParseBearerTokenResult = { ok: true; token: string } | { ok: false; reason: string };
+export type ParseBearerTokenResult =
+  | { ok: true; token: string }
+  | { ok: false; reason: string; code: 'missing_token' | 'malformed_token' };
 
 /**
  * Extracts the Bearer token from a raw `Authorization` header value.
@@ -70,38 +74,40 @@ export type ParseBearerTokenResult = { ok: true; token: string } | { ok: false; 
  */
 export function parseBearerToken(header: string): ParseBearerTokenResult {
   if (!header) {
-    return { ok: false, reason: 'missing bearer token' };
+    return { ok: false, reason: 'missing bearer token', code: 'missing_token' };
   }
 
   const spaceIndex = header.indexOf(' ');
   if (spaceIndex === -1) {
     // e.g. "Bearer" with no space at all
-    return { ok: false, reason: 'missing bearer token' };
+    return { ok: false, reason: 'missing bearer token', code: 'missing_token' };
   }
 
   const scheme = header.slice(0, spaceIndex);
   const rest = header.slice(spaceIndex + 1);
 
   if (scheme.toLowerCase() !== 'bearer') {
-    return { ok: false, reason: 'missing bearer token' };
+    return { ok: false, reason: 'missing bearer token', code: 'missing_token' };
   }
 
   // Allow one or more spaces after the scheme (RFC 9110) while still rejecting
   // tokens that contain inner whitespace.
   const token = rest.replace(/^ +/, '');
   if (!token) {
-    return { ok: false, reason: 'missing bearer token' };
+    return { ok: false, reason: 'missing bearer token', code: 'missing_token' };
   }
 
   if (/\s/.test(token)) {
-    return { ok: false, reason: 'malformed bearer token' };
+    return { ok: false, reason: 'malformed bearer token', code: 'malformed_token' };
   }
 
   return { ok: true, token };
 }
 
 function parseCustomToken(token: string | undefined): ParseBearerTokenResult {
-  return token ? { ok: true, token } : { ok: false, reason: 'missing bearer token' };
+  return token
+    ? { ok: true, token }
+    : { ok: false, reason: 'missing bearer token', code: 'missing_token' };
 }
 
 /**
@@ -182,10 +188,12 @@ export type RequestHeaders = Record<string, string | string[] | undefined>;
  * ```
  */
 export type AuthenticateRequestResult =
-  | { ok: true; address: string; jti?: string; clientDomain?: string }
+  | { ok: true; address: string; jti?: string; clientDomain?: string; memo?: string }
   | {
       ok: false;
       error: BearerErrorCode;
+      /** Stable machine-readable code for adapter responses. */
+      code: Sep10ErrorCode;
       reason: string;
       wwwAuthenticate: string;
       logMessage: string;
@@ -271,12 +279,14 @@ export async function verifyRequestHeaders(
 
   const fail = (
     error: BearerErrorCode,
+    code: Sep10ErrorCode,
     reason: string,
     logMessage: string,
     logContext?: Record<string, unknown>,
   ): AuthenticateRequestResult => ({
     ok: false,
     error,
+    code,
     reason,
     wwwAuthenticate: buildWwwAuthenticate(realm, error),
     logMessage,
@@ -287,7 +297,12 @@ export async function verifyRequestHeaders(
   const parsed = parseBearerToken((Array.isArray(rawHeader) ? rawHeader[0] : rawHeader) ?? '');
 
   if (!parsed.ok) {
-    return fail('invalid_request', parsed.reason, 'sep10-auth: missing or malformed bearer token');
+    return fail(
+      'invalid_request',
+      parsed.code,
+      parsed.reason,
+      'sep10-auth: missing or malformed bearer token',
+    );
   }
 
   const token = parsed.token;
@@ -295,6 +310,7 @@ export async function verifyRequestHeaders(
   if (token.length > maxTokenLength) {
     return fail(
       'invalid_token',
+      'token_too_large',
       'bearer token too large',
       'sep10-auth: bearer token exceeds maximum length',
       { length: token.length },
@@ -308,6 +324,7 @@ export async function verifyRequestHeaders(
       return {
         ok: false,
         error: 'invalid_token',
+        code: 'account_load_failed',
         reason: 'account_load_failed',
         wwwAuthenticate: buildWwwAuthenticate(realm, 'invalid_token'),
         logMessage: 'sep10-auth: account loader failed during verification',
@@ -316,9 +333,13 @@ export async function verifyRequestHeaders(
     }
     return fail(
       'invalid_token',
-      'invalid_token',
+      result.error ?? 'invalid_token',
       'sep10-auth: challenge verification failed',
-      { errorCode: result.errorCode, error: result.error },
+      {
+        errorCode: result.errorCode,
+        error: result.error,
+        reason: result.error ?? 'invalid_token',
+      },
     );
   }
 
@@ -327,6 +348,7 @@ export async function verifyRequestHeaders(
     address: result.address,
     ...(result.jti !== undefined ? { jti: result.jti } : {}),
     ...(result.clientDomain ? { clientDomain: result.clientDomain } : {}),
+    ...(result.memo ? { memo: result.memo } : {}),
   };
 }
 
@@ -363,6 +385,7 @@ export async function applyRevocationStore(
     return {
       ok: false,
       error: 'invalid_token',
+      code: 'token_revoked',
       reason: 'address revoked',
       wwwAuthenticate: buildWwwAuthenticate(realm, 'invalid_token'),
       logMessage: 'sep10-auth: address is revoked',
@@ -375,6 +398,7 @@ export async function applyRevocationStore(
       return {
         ok: false,
         error: 'invalid_token',
+        code: 'token_revoked',
         reason: 'token revoked',
         wwwAuthenticate: buildWwwAuthenticate(realm, 'invalid_token'),
         logMessage: 'sep10-auth: token is revoked',
@@ -419,8 +443,9 @@ export async function authenticateRequest(
 /**
  * Creates an Express middleware that authenticates requests carrying a signed
  * SEP-10 challenge as `Authorization: Bearer <base64-xdr>`. On success it sets
- * `req.stellarAddress` (and `req.stellarTokenId` when a `jti` is present) and
- * calls `next()`; on failure it responds with 401 and an RFC 6750
+ * `req.stellarAddress`, plus `req.stellarTokenId`, `req.stellarClientDomain`
+ * and `req.stellarMemo` when the verified challenge carries them, and calls
+ * `next()`; on failure it responds with 401 and an RFC 6750
  * `WWW-Authenticate` header.
  *
  * @param options - The SEP-10 middleware options. Validated eagerly at
@@ -485,6 +510,7 @@ export function createSep10Middleware(options: Sep10MiddlewareOptions): RequestH
         result = {
           ok: false,
           error: 'invalid_request',
+          code: 'missing_token',
           reason: rawToken.reason,
           wwwAuthenticate: buildWwwAuthenticate(realm, 'invalid_request'),
           logMessage: 'sep10-auth: missing or malformed bearer token',
@@ -507,25 +533,9 @@ export function createSep10Middleware(options: Sep10MiddlewareOptions): RequestH
     }
 
     if (!result.ok) {
-      // Map the internal reason to a Sep10ErrorCode
-      let code: import('./errors').Sep10ErrorCode;
-      let status = 401;
-      let message = 'unauthorized';
-      if (result.reason === 'account_load_failed') {
-        code = 'account_load_failed';
-        status = 503;
-        message = 'account lookup unavailable';
-      } else if (result.reason === 'address revoked' || result.reason === 'token revoked') {
-        code = 'token_revoked';
-      } else if (result.reason === 'bearer token too large') {
-        code = 'token_too_large';
-      } else if (result.reason === 'malformed bearer token') {
-        code = 'malformed_token';
-      } else if (result.error === 'invalid_request') {
-        code = 'missing_token';
-      } else {
-        code = 'invalid_token';
-      }
+      const status = getErrorStatus(result.code);
+      const message =
+        result.code === 'account_load_failed' ? 'account lookup unavailable' : 'unauthorized';
 
       logger.warn(result.logMessage, {
         ...result.logContext,
@@ -537,7 +547,7 @@ export function createSep10Middleware(options: Sep10MiddlewareOptions): RequestH
       if (status === 401) {
         response.set('WWW-Authenticate', result.wwwAuthenticate);
       }
-      response.json(makeErrorBody(message, code, { reason: result.reason }));
+      response.json(makeErrorBody(message, result.code, { reason: result.reason }));
       return;
     }
 
@@ -545,6 +555,7 @@ export function createSep10Middleware(options: Sep10MiddlewareOptions): RequestH
     req.stellarAddress = result.address;
     req.stellarTokenId = result.jti;
     req.stellarClientDomain = result.clientDomain;
+    req.stellarMemo = result.memo;
     next();
   };
 }

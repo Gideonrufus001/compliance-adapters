@@ -135,6 +135,23 @@ export {
   type KafkaForwarderOptions,
   type KafkaProducer,
 } from './forwarder';
+/**
+ * @example
+ * ```ts
+ * import { SqsForwarder } from '@compliance-adapters/horizon-listener';
+ *
+ * const forwarder = new SqsForwarder({
+ *   queueUrl: 'https://sqs.us-east-1.amazonaws.com/123456789012/events',
+ *   client: sqsClient,
+ * });
+ * await forwarder.forward(event);
+ * ```
+ */
+export {
+  SqsForwarder,
+  type SqsForwarderOptions,
+  type SqsClient,
+} from './sqsForwarder';
 export {
   MetricsRegistry,
   NoopMetricsRegistry,

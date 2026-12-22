@@ -92,7 +92,7 @@ describe('SEP-10 express-app example', () => {
     });
   });
 
-  describe('GET /protected', () => {
+  describe('SEP-10 login and JWT protected route', () => {
     it('returns 401 when no Authorization header is provided', async () => {
       const { app } = makeApp();
 
@@ -106,7 +106,7 @@ describe('SEP-10 express-app example', () => {
       const { app } = makeApp();
 
       const res = await request(app)
-        .get('/protected')
+        .get('/login')
         .set('Authorization', 'Bearer not-a-real-signed-xdr');
 
       expect(res.status).toBe(401);
@@ -132,10 +132,15 @@ describe('SEP-10 express-app example', () => {
       const signedXDR = tx.toXDR();
 
       // 3. Call the protected route with the signed XDR as a bearer token.
-      const protectedRes = await request(app)
-        .get('/protected')
+      const loginRes = await request(app)
+        .get('/login')
         .set('Authorization', `Bearer ${signedXDR}`);
 
+      expect(loginRes.status).toBe(200);
+      expect(typeof loginRes.body.token).toBe('string');
+      const protectedRes = await request(app)
+        .get('/protected')
+        .set('Authorization', `Bearer ${loginRes.body.token}`);
       expect(protectedRes.status).toBe(200);
       expect(protectedRes.body.address).toBe(client.publicKey());
     });
@@ -156,7 +161,7 @@ describe('SEP-10 express-app example', () => {
       tx.sign(attacker);
 
       const protectedRes = await request(app)
-        .get('/protected')
+        .get('/login')
         .set('Authorization', `Bearer ${tx.toXDR()}`);
 
       expect(protectedRes.status).toBe(401);

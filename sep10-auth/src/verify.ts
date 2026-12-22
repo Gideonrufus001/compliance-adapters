@@ -3,7 +3,14 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { MuxedAccount, Networks, Operation, Transaction, WebAuth } from '@stellar/stellar-sdk';
+import {
+  Keypair,
+  MuxedAccount,
+  Networks,
+  Operation,
+  Transaction,
+  WebAuth,
+} from '@stellar/stellar-sdk';
 import { assertBareDomain, warnIfDefaultNetworkPassphrase } from './challenge';
 import { isValidStellarAddress } from '@compliance-adapters/shared';
 
@@ -188,6 +195,14 @@ export interface VerifyResult {
    */
   clientDomain?: string;
   /**
+   * The memo carried by the verified challenge, when present. Text and id
+   * memos are returned as their string value; hash and return memos are
+   * returned as lowercase hex. Present only when `valid` is `true` and the
+   * transaction actually carries a memo. SEP-10 tokens for shared accounts
+   * use `G...:memo` as the `sub` claim.
+   */
+  memo?: string;
+  /**
    * Identifier of the verified token (`jti`): the hex-encoded hash of the
    * challenge transaction. Present only when `valid` is `true`. Pass it to
    * `RevocationStore.revokeToken` to sign out one session without affecting
@@ -222,7 +237,11 @@ function hasSignerSignature(tx: Transaction, accountId: string): boolean {
   }
 }
 
-function hasThresholdWeight(tx: Transaction, signers: AccountRecord['signers'], threshold: number): boolean {
+function hasThresholdWeight(
+  tx: Transaction,
+  signers: AccountRecord['signers'],
+  threshold: number,
+): boolean {
   const hash = tx.hash();
   let weight = 0;
   for (const signer of signers) {
@@ -250,7 +269,9 @@ function encodeMemo(memo: { type: string; value: unknown }): string {
   if (memo.value === null || memo.value === undefined) return '';
   if (Buffer.isBuffer(memo.value) || memo.value instanceof Uint8Array) {
     const buf = Buffer.from(memo.value);
-    return memo.type === 'hash' || memo.type === 'return' ? buf.toString('hex') : buf.toString('utf8');
+    return memo.type === 'hash' || memo.type === 'return'
+      ? buf.toString('hex')
+      : buf.toString('utf8');
   }
   return String(memo.value);
 }
@@ -371,7 +392,12 @@ export async function verifyChallenge(
     homeDomainList.forEach((d) => assertBareDomain('homeDomains', d));
     webAuthDomains.forEach((d) => assertBareDomain('webAuthDomain', d));
   } catch (error) {
-    return { valid: false, address: '', error: (error as Error).message, errorCode: 'INVALID_OPTIONS' };
+    return {
+      valid: false,
+      address: '',
+      error: (error as Error).message,
+      errorCode: 'INVALID_OPTIONS',
+    };
   }
 
   const now = options.now ?? Date.now;
@@ -469,7 +495,10 @@ export async function verifyChallenge(
               webAuthDomain,
             );
           } catch (e) {
-            if (!(classifyError(e) === 'CHALLENGE_EXPIRED' && hasThresholdWeight(tx, account!.signers, account!.thresholds.med_threshold))) {
+            if (!(
+              classifyError(e) === 'CHALLENGE_EXPIRED' &&
+              hasThresholdWeight(tx, account!.signers, account!.thresholds.med_threshold)
+            )) {
               throw e;
             }
           }
@@ -486,7 +515,9 @@ export async function verifyChallenge(
               webAuthDomain,
             );
           } catch (e) {
-            if (!(classifyError(e) === 'CHALLENGE_EXPIRED' && hasSignerSignature(tx, baseAccount))) {
+            if (!(
+              classifyError(e) === 'CHALLENGE_EXPIRED' && hasSignerSignature(tx, baseAccount)
+            )) {
               throw e;
             }
           }
@@ -511,8 +542,9 @@ export async function verifyChallenge(
         }
       }
 
+      const txMemo = encodeMemo(tx.memo);
+
       if (options.expectedMemo !== undefined) {
-        const txMemo = encodeMemo(tx.memo);
         const isBinaryMemo = tx.memo.type === 'hash' || tx.memo.type === 'return';
         const matches = isBinaryMemo
           ? txMemo === options.expectedMemo.toLowerCase()
@@ -540,6 +572,7 @@ export async function verifyChallenge(
         ...(muxed ? { muxedId: muxed.id() } : {}),
         jti: tx.hash().toString('hex'),
         ...(clientDomain ? { clientDomain } : {}),
+        ...(txMemo ? { memo: txMemo } : {}),
       };
     } catch (error) {
       lastError = error;

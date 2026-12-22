@@ -188,6 +188,17 @@ export interface TracingOptions {
    */
   sampleRate?: number;
   /**
+   * Ratio-based sampling in [0, 1]. Root spans are sampled using a
+   * deterministic decision derived from the generated trace ID, so a given
+   * trace is consistently sampled or dropped across services. Children
+   * inherit the parent decision via `TracingContext.sampled` (parent-based
+   * sampling). Unsampled spans become cheap no-ops. Defaults to 1 (sample
+   * everything). When both `sampler` and `sampleRatio` are set, both must
+   * allow the span. When both `sampleRate` and `sampleRatio` are set, both
+   * must allow the span.
+   */
+  sampleRatio?: number;
+  /**
    * When `true` (default), event/payload data is NOT attached to spans.
    * Set to `false` only in environments where payload logging is acceptable.
    */
@@ -226,6 +237,22 @@ export function normalizeTraceState(tracestate: string | undefined): string | un
 
 function randomHex(bytes: number): string {
   return randomBytes(bytes).toString('hex');
+}
+
+/**
+ * Deterministic sampling decision for a trace ID. Maps the low 64 bits of the
+ * trace ID into [0, 1) and compares against `ratio`, so every service that
+ * sees the same trace ID reaches the same decision.
+ */
+function isTraceSampled(traceId: string, ratio: number): boolean {
+  if (ratio >= 1) return true;
+  if (ratio <= 0) return false;
+  const tail = traceId.slice(-16);
+  const value = Number.parseInt(tail, 16);
+  if (Number.isNaN(value)) return Math.random() < ratio;
+  // 2^64 is not exactly representable; scale by 2^52 for a stable fraction.
+  const fraction = (value % 2 ** 52) / 2 ** 52;
+  return fraction < ratio;
 }
 
 // ── Live span implementation ──────────────────────────────────────────────────
@@ -317,12 +344,13 @@ class NoopSpan implements Span {
  */
 export class DefaultTracer implements Tracer {
   private readonly options: Required<
-    Omit<TracingOptions, 'exporter' | 'onExportError' | 'serviceName' | 'sampleRate'>
+    Omit<TracingOptions, 'exporter' | 'onExportError' | 'serviceName' | 'sampleRate' | 'sampleRatio'>
   > & {
     exporter: SpanExporter | undefined;
     onExportError: ((error: unknown) => void) | undefined;
     serviceName: string | undefined;
     sampleRate: number | undefined;
+    sampleRatio: number | undefined;
   };
   private readonly pending: Promise<void>[] = [];
   private shuttingDown = false;
@@ -334,10 +362,17 @@ export class DefaultTracer implements Tracer {
     ) {
       throw new Error(`tracing: sampleRate must be in [0, 1], got ${options.sampleRate}`);
     }
+    if (
+      options.sampleRatio !== undefined &&
+      (options.sampleRatio < 0 || options.sampleRatio > 1 || Number.isNaN(options.sampleRatio))
+    ) {
+      throw new Error(`tracing: sampleRatio must be in [0, 1], got ${options.sampleRatio}`);
+    }
     this.options = {
       exporter: options.exporter,
       sampler: options.sampler ?? (() => true),
       sampleRate: options.sampleRate,
+      sampleRatio: options.sampleRatio,
       redactPayload: options.redactPayload !== false, // default true
       onExportError: options.onExportError,
       serviceName: options.serviceName,
@@ -349,7 +384,8 @@ export class DefaultTracer implements Tracer {
     // Parent-based sampling: inherit an explicit parent decision first.
     if (parentContext?.sampled !== undefined) {
       if (!parentContext.sampled) return new NoopSpan();
-    } else {
+    } else if (!parentContext) {
+      // Root span: apply the sampler predicate and ratio-based decisions.
       if (!this.options.sampler(name)) return new NoopSpan();
       const rate = this.options.sampleRate;
       if (rate !== undefined && !(rate >= 1) && (rate <= 0 || Math.random() >= rate)) {
@@ -358,6 +394,10 @@ export class DefaultTracer implements Tracer {
     }
 
     const traceId = parentContext?.traceId ?? randomHex(16);
+    const ratio = this.options.sampleRatio;
+    if (parentContext?.sampled === undefined && ratio !== undefined && !isTraceSampled(traceId, ratio)) {
+      return new NoopSpan();
+    }
     const spanId = randomHex(8);
     const parentSpanId = parentContext?.spanId;
 
@@ -391,10 +431,10 @@ export class DefaultTracer implements Tracer {
       return undefined;
     }
     const traceState = normalizeTraceState(tracestate);
+    const sampled = parts[3] === '01';
     return traceState
-      ? { traceId: parts[1], spanId: parts[2], traceState }
-      : { traceId: parts[1], spanId: parts[2] };
-    return { traceId: parts[1], spanId: parts[2], sampled: parts[3] === '01' };
+      ? { traceId: parts[1], spanId: parts[2], traceState, sampled }
+      : { traceId: parts[1], spanId: parts[2], sampled };
   }
 
   injectContext(context: TracingContext): string {
@@ -578,13 +618,20 @@ class OtelTracerAdapter implements Tracer {
     return span;
   }
 
-  extractContext(traceparent: string | undefined): TracingContext | undefined {
+  extractContext(
+    traceparent: string | undefined,
+    tracestate?: string | undefined,
+  ): TracingContext | undefined {
     if (!traceparent) return undefined;
     const parts = traceparent.split('-');
     if (parts.length < 4 || parts[1].length !== 32 || parts[2].length !== 16) {
       return undefined;
     }
-    return { traceId: parts[1], spanId: parts[2] };
+    const traceState = normalizeTraceState(tracestate);
+    const sampled = parts[3] === '01';
+    return traceState
+      ? { traceId: parts[1], spanId: parts[2], traceState, sampled }
+      : { traceId: parts[1], spanId: parts[2], sampled };
   }
 
   injectContext(context: TracingContext): string {
