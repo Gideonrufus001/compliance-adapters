@@ -35,7 +35,7 @@ describe('HttpWebhookSender', () => {
       'Idempotency-Key': 'evt-1',
       'X-Compliance-Schema-Version': '1',
     });
-    expect(JSON.parse(init.body)).toEqual({ event });
+    expect(JSON.parse(init.body)).toEqual({ schemaVersion: 1, event });
   });
 
   it('throws when the response is not ok', async () => {
@@ -118,7 +118,7 @@ describe('HttpWebhookSender', () => {
       // Known-answer test: sha256 HMAC of "<timestamp>.<fixed body above>"
       // under 'known-secret', pre-computed independently of the implementation.
       expect(init.headers['X-Signature']).toBe(
-        'sha256=1c7748523c86084c5fb73969db62fe44c64bdbd28da9aa63987badff4f56b1ef',
+        'sha256=733f07370f64bf9e79ea6fb103a9ce12b04cb4d281b4d48fce963be687af8ba3',
       );
     } finally {
       jest.spyOn(Date, 'now').mockRestore();
@@ -205,8 +205,8 @@ describe('HttpWebhookSender', () => {
     const secondCall = fetchImpl.mock.calls[1];
 
     // Both calls should send the same event
-    expect(JSON.parse((firstCall[1] as any).body)).toEqual({ event });
-    expect(JSON.parse((secondCall[1] as any).body)).toEqual({ event });
+    expect(JSON.parse((firstCall[1] as any).body)).toEqual({ schemaVersion: 1, event });
+    expect(JSON.parse((secondCall[1] as any).body)).toEqual({ schemaVersion: 1, event });
 
     // Webhook receiver implementation would use an idempotency-key header
     // (once added to this implementation) to detect that both calls are for
@@ -682,10 +682,48 @@ describe('HttpWebhookSender', () => {
       expect(validate.errors).toBeNull();
     });
 
+    it('includes schemaVersion in the body of every delivery shape', async () => {
+      const fetchImpl = jest.fn().mockResolvedValue({ ok: true, status: 200 });
+      const sender = new HttpWebhookSender({ url: 'http://localhost:9999/webhook', fetchImpl });
+      const version = HttpWebhookSender.WEBHOOK_SCHEMA_VERSION;
+
+      await sender.send(makeEvent());
+      const singleBody = JSON.parse(fetchImpl.mock.calls[0][1].body);
+      expect(singleBody.schemaVersion).toBe(version);
+      expect(singleBody.event).toBeDefined();
+      expect(fetchImpl.mock.calls[0][1].headers['X-Compliance-Schema-Version']).toBe(
+        String(version),
+      );
+
+      await sender.sendBatch([makeEvent({ id: 'evt-batch-schema' })]);
+      const batchBody = JSON.parse(fetchImpl.mock.calls[1][1].body);
+      expect(batchBody.schemaVersion).toBe(version);
+      expect(Array.isArray(batchBody.events)).toBe(true);
+      expect(fetchImpl.mock.calls[1][1].headers['X-Compliance-Schema-Version']).toBe(
+        String(version),
+      );
+    });
+
+    it('exposes the emitted schema version through getWebhookSchemaVersion', () => {
+      // Imported lazily so this test adds nothing to the module's import block.
+      const { getWebhookSchemaVersion } = require('../src/webhook') as {
+        getWebhookSchemaVersion: () => number;
+      };
+      expect(getWebhookSchemaVersion()).toBe(HttpWebhookSender.WEBHOOK_SCHEMA_VERSION);
+      expect(HttpWebhookSender.SUPPORTED_SCHEMA_VERSIONS).toContain(getWebhookSchemaVersion());
+    });
+
     it('rejects a payload missing required fields', () => {
       const version = HttpWebhookSender.WEBHOOK_SCHEMA_VERSION;
       const validate = makeValidator(version);
       expect(validate({})).toBe(false);
+    });
+
+    it('rejects a payload that omits schemaVersion even when the event is present', () => {
+      const version = HttpWebhookSender.WEBHOOK_SCHEMA_VERSION;
+      const validate = makeValidator(version);
+      expect(validate({ event: makeEvent() })).toBe(false);
+      expect(validate({ events: [makeEvent()] })).toBe(false);
     });
   });
 

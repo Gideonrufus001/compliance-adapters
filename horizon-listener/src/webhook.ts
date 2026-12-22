@@ -19,8 +19,8 @@ export const WEBHOOK_SCHEMA_VERSION = 1;
 /**
  * Returns the webhook payload schema version currently emitted by
  * {@link HttpWebhookSender}. Contract tests use this to select the matching
- * JSON Schema file (e.g. `schemas/webhook.v1.schema.json`) and validate the
- * sender's serialized output against it.
+ * JSON Schema file (e.g. `schemas/v1.json`) and validate the sender's
+ * serialized output against it.
  */
 export function getWebhookSchemaVersion(): number {
   return WEBHOOK_SCHEMA_VERSION;
@@ -28,17 +28,21 @@ export function getWebhookSchemaVersion(): number {
 
 /**
  * Shape of a single-event webhook payload (the body emitted when batching is
- * disabled). Mirrors `schemas/webhook.v1.schema.json`.
+ * disabled). Mirrors `schemas/v1.json`.
  */
 export interface WebhookEventPayload {
+  /** Payload schema version; matches `X-Compliance-Schema-Version` and `schemas/v1.json`. */
+  schemaVersion: number;
   event: RawContractEvent;
 }
 
 /**
  * Shape of a batched webhook payload (the body emitted when `batchSize > 1`).
- * Mirrors `schemas/webhook.v1.schema.json`.
+ * Mirrors `schemas/v1.json`.
  */
 export interface WebhookBatchPayload {
+  /** Payload schema version; matches `X-Compliance-Schema-Version` and `schemas/v1.json`. */
+  schemaVersion: number;
   events: RawContractEvent[];
 }
 
@@ -288,7 +292,7 @@ export class HttpWebhookSender implements WebhookSender {
    */
   async send(event: RawContractEvent): Promise<void> {
     if (this.batchSize <= 1) {
-      const payload: WebhookEventPayload = { event };
+      const payload: WebhookEventPayload = { schemaVersion: WEBHOOK_SCHEMA_VERSION, event };
       return this.deliver(JSON.stringify(payload), event.id, [event.id]);
     }
     return new Promise<void>((resolve, reject) => {
@@ -310,7 +314,8 @@ export class HttpWebhookSender implements WebhookSender {
     if (events.length === 0) return;
     const ids = events.map((e) => e.id);
     const idempotencyKey = createHmac('sha256', 'batch').update(ids.join(',')).digest('hex');
-    await this.deliver(JSON.stringify({ events }), idempotencyKey, ids);
+    const payload: WebhookBatchPayload = { schemaVersion: WEBHOOK_SCHEMA_VERSION, events };
+    await this.deliver(JSON.stringify(payload), idempotencyKey, ids);
   }
 
   /**
@@ -337,7 +342,7 @@ export class HttpWebhookSender implements WebhookSender {
     // Stable across retries of the same batch, so receivers can deduplicate.
     const idempotencyKey = createHmac('sha256', 'batch').update(ids.join(',')).digest('hex');
     try {
-      const payload: WebhookBatchPayload = { events };
+      const payload: WebhookBatchPayload = { schemaVersion: WEBHOOK_SCHEMA_VERSION, events };
       await this.deliver(JSON.stringify(payload), idempotencyKey, ids);
       pending.forEach((p) => p.resolve());
     } catch (err) {

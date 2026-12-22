@@ -410,6 +410,17 @@ signatureHeader, secrets)` helper, which accepts a list of secrets.
 No delivery fails at any step, because there is always a signature the
 receiver accepts.
 
+## Webhook payload schema
+
+Every HTTP delivery body carries a `schemaVersion` field alongside the payload
+itself — `{ "schemaVersion": 1, "event": ... }` for single-event deliveries and
+`{ "schemaVersion": 1, "events": [...] }` for batches — matching the
+`X-Compliance-Schema-Version` header and the JSON Schema committed at
+[`schemas/v1.json`](./schemas/v1.json). Receivers that validate deliveries
+against that schema can branch on the version before parsing the payload, and
+the field keeps the HTTP transport aligned with the Kafka envelope, which has
+always carried `schemaVersion`.
+
 ## Idempotency-Key header
 
 Every delivery carries `Idempotency-Key: <event.id>`. The value is the same on
@@ -424,7 +435,8 @@ Batching is opt-in:
 const sender = new HttpWebhookSender({ url, batchSize: 50, batchMaxWaitMs: 500 });
 ```
 
-With `batchSize > 1`, events are buffered and POSTed as `{ "events": [...] }`
+With `batchSize > 1`, events are buffered and POSTed as
+`{ "schemaVersion": 1, "events": [...] }`
 when the buffer reaches `batchSize` or `batchMaxWaitMs` elapses. The signature
 covers the whole body and the batch is retried as a unit; each `send()`
 promise settles with its batch. Call `await sender.stop()` (or `flush()`) on
