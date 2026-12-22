@@ -41,6 +41,12 @@ export { Counter }
 export function createWebhookForwarder(options: WebhookForwarderOptions): HorizonListener;
 
 // @public
+export interface CursorStore {
+    load(): Promise<string | undefined> | string | undefined;
+    save(cursor: string): Promise<void> | void;
+}
+
+// @public
 export interface DeadLetterEvent {
     // (undocumented)
     error: {
@@ -70,10 +76,22 @@ interface EventSource_2 {
     // (undocumented)
     getEvents(cursor: string | undefined): Promise<{
         events: RawContractEvent[];
+        latestLedger?: number;
         nextCursor: string;
     }>;
 }
 export { EventSource_2 as EventSource }
+
+// @public
+export class FileCursorStore implements CursorStore {
+    constructor(filePath: string);
+    // (undocumented)
+    getFilePath(): string;
+    // (undocumented)
+    load(): Promise<string | undefined>;
+    // (undocumented)
+    save(cursor: string): Promise<void>;
+}
 
 // @public
 export class FileDeadLetterQueue extends InMemoryDeadLetterQueue {
@@ -108,6 +126,10 @@ export class HorizonListener {
 export interface HorizonListenerOptions {
     // (undocumented)
     backoffOptions?: BackoffOptions;
+    // (undocumented)
+    continueOnFailureHandlerError?: boolean;
+    // (undocumented)
+    cursorStore?: CursorStore;
     eventRetry?: {
         maxRetries?: number;
         jitter?: boolean;
@@ -208,14 +230,19 @@ export class RpcEventSource implements EventSource_2 {
     // (undocumented)
     getEvents(cursor: string | undefined): Promise<{
         events: RawContractEvent[];
+        latestLedger?: number;
         nextCursor: string;
     }>;
+    // (undocumented)
+    stop(): void;
 }
 
 // @public (undocumented)
 export interface RpcEventSourceOptions {
     // (undocumented)
     contractIds: string[];
+    // (undocumented)
+    limit?: number;
     // (undocumented)
     networkPassphrase: string;
     // (undocumented)
@@ -224,6 +251,15 @@ export interface RpcEventSourceOptions {
     startLedger?: number;
     // (undocumented)
     timeoutMs?: number;
+}
+
+// @public
+export class StartLedgerInFutureError extends Error {
+    constructor(message: string, startLedger: number, latestLedger: number);
+    // (undocumented)
+    readonly latestLedger: number;
+    // (undocumented)
+    readonly startLedger: number;
 }
 
 export { Span }

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { consoleLogger, noopLogger, createLeveledLogger } from '../src/index';
+import { consoleLogger, noopLogger, createLeveledLogger, createPrettyLogger } from '../src/index';
 
 // ---------------------------------------------------------------------------
 // consoleLogger
@@ -272,5 +272,94 @@ describe('createLeveledLogger', () => {
         }
       }
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// createPrettyLogger
+// ---------------------------------------------------------------------------
+
+describe('createPrettyLogger', () => {
+  const originalPretty = process.env.LOG_PRETTY;
+
+  let debugSpy: jest.SpyInstance;
+  let infoSpy: jest.SpyInstance;
+  let warnSpy: jest.SpyInstance;
+  let errorSpy: jest.SpyInstance;
+
+  beforeEach(() => {
+    delete process.env.LOG_PRETTY;
+    debugSpy = jest.spyOn(console, 'debug').mockImplementation(() => undefined);
+    infoSpy = jest.spyOn(console, 'info').mockImplementation(() => undefined);
+    warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    errorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    if (originalPretty === undefined) {
+      delete process.env.LOG_PRETTY;
+    } else {
+      process.env.LOG_PRETTY = originalPretty;
+    }
+  });
+
+  it('enables pretty output when the pretty option is true', () => {
+    const logger = createPrettyLogger({ pretty: true });
+    logger.info('hello');
+    expect(infoSpy).toHaveBeenCalledTimes(1);
+    const line = infoSpy.mock.calls[0][0] as string;
+    expect(line).not.toContain('{"level"');
+    expect(line).toContain('hello');
+  });
+
+  it('enables pretty output when LOG_PRETTY=1 is set', () => {
+    process.env.LOG_PRETTY = '1';
+    const logger = createPrettyLogger();
+    logger.info('from env');
+    expect(infoSpy).toHaveBeenCalledTimes(1);
+    const line = infoSpy.mock.calls[0][0] as string;
+    expect(line).not.toContain('{"level"');
+    expect(line).toContain('from env');
+  });
+
+  it('defaults to JSON output when neither the option nor the env var is set', () => {
+    const logger = createPrettyLogger();
+    logger.info('json line', { key: 'value' });
+    expect(infoSpy).toHaveBeenCalledTimes(1);
+    const line = infoSpy.mock.calls[0][0] as string;
+    const parsed = JSON.parse(line);
+    expect(parsed.level).toBe('info');
+    expect(parsed.message).toBe('json line');
+    expect(parsed.key).toBe('value');
+  });
+
+  it('formats a line containing the coloured level, timestamp, message and fields', () => {
+    const logger = createPrettyLogger({ pretty: true });
+    logger.warn('disk almost full', { freeMb: 12 });
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    const line = warnSpy.mock.calls[0][0] as string;
+
+    // coloured level (ANSI escape sequence around the level name)
+    expect(line).toMatch(/\u001b\[[0-9;]*m.*WARN.*\u001b\[0m/i);
+    // ISO-8601 timestamp
+    expect(line).toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+    // message
+    expect(line).toContain('disk almost full');
+    // fields
+    expect(line).toContain('freeMb');
+    expect(line).toContain('12');
+  });
+
+  it('routes each level to the matching console method', () => {
+    const logger = createPrettyLogger({ pretty: true });
+    logger.debug('d');
+    logger.info('i');
+    logger.warn('w');
+    logger.error('e');
+    expect(debugSpy).toHaveBeenCalledTimes(1);
+    expect(infoSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy).toHaveBeenCalledTimes(1);
   });
 });

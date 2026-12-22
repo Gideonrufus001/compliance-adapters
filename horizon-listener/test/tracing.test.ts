@@ -522,10 +522,30 @@ describe('HttpWebhookSender tracing integration', () => {
     expect(webhookSpan.status).toBe('ok');
     expect(webhookSpan.attributes['event.id']).toBe('evt-hook');
     expect(webhookSpan.attributes['http.status_code']).toBe(200);
+    // Span attributes carry only the origin + path — never query credentials.
+    expect(webhookSpan.attributes['webhook.url']).toBe('http://localhost:9999/webhook');
 
     // traceparent header was injected
     const [, init] = fetchImpl.mock.calls[0];
     expect(init.headers['traceparent']).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
+  });
+
+  it('webhook span attributes never include URL credentials (issue #1249)', async () => {
+    const fetchImpl = jest.fn().mockResolvedValue({ ok: true, status: 200 });
+    const { tracer, spans } = makeTracer();
+
+    const sender = new HttpWebhookSender({
+      url: 'https://user:pass@x.test/h?token=SECRET',
+      fetchImpl,
+      tracer,
+    });
+
+    await sender.send(makeEvent());
+    await tracer.shutdown();
+
+    const webhookSpan = spans.find((s) => s.name === 'webhook')!;
+    expect(webhookSpan.attributes['webhook.url']).toBe('https://x.test/h');
+    expect(JSON.stringify(webhookSpan.attributes)).not.toContain('SECRET');
   });
 
   it('webhook span status is error on non-2xx response', async () => {

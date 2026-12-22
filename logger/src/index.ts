@@ -600,8 +600,22 @@ export function jsonLogger(
     stream?: JsonLogStream;
     debugSampleRate?: number;
     sampleRate?: number;
+    /** Emit human-readable lines instead of JSON. Defaults to `LOG_PRETTY === '1'`. */
+    pretty?: boolean;
+    /** Disable ANSI colour codes in pretty output. */
+    noColor?: boolean;
   } = {},
 ): Logger {
+  const pretty = options.pretty ?? envPrettyEnabled();
+  if (pretty) {
+    return prettyLogger({
+      level: options.level,
+      stream: options.stream,
+      debugSampleRate: options.debugSampleRate,
+      sampleRate: options.sampleRate,
+      noColor: options.noColor,
+    });
+  }
   const minLevel = options.level ?? 'debug';
   const minRank = LOG_LEVEL_RANK[minLevel];
   const sampleRate = resolveDebugSampleRate({
@@ -629,4 +643,109 @@ export function jsonLogger(
     warn: (...args: unknown[]) => emit('warn', args),
     error: (...args: unknown[]) => emit('error', args),
   };
+}
+
+// ── Pretty printing ───────────────────────────────────────────────────────────
+
+const ANSI_RESET = '\u001b[0m';
+const ANSI_DIM = '\u001b[2m';
+const LEVEL_COLOURS: Record<LogLevel, string> = {
+  debug: '\u001b[90m',
+  info: '\u001b[36m',
+  warn: '\u001b[33m',
+  error: '\u001b[31m',
+};
+
+function formatFieldValue(value: unknown): string {
+  if (value instanceof Error) {
+    return value.stack ?? `${value.name}: ${value.message}`;
+  }
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function formatPrettyLine(
+  level: LogLevel,
+  msg: string,
+  context: Record<string, unknown>,
+  time: number,
+  colour: boolean,
+): string {
+  const timestamp = new Date(time).toISOString();
+  const label = level.toUpperCase().padEnd(5);
+  const levelText = colour ? `${LEVEL_COLOURS[level]}${label}${ANSI_RESET}` : label;
+  const timeText = colour ? `${ANSI_DIM}${timestamp}${ANSI_RESET}` : timestamp;
+  const parts: string[] = [timeText, levelText];
+  if (msg) parts.push(msg);
+  for (const [key, value] of Object.entries(context)) {
+    if (value === undefined) continue;
+    const rendered = formatFieldValue(value);
+    parts.push(rendered.includes('\n') ? `${key}=\n${rendered}` : `${key}=${rendered}`);
+  }
+  return parts.join(' ') + '\n';
+}
+
+export interface PrettyLoggerOptions {
+  /** Minimum level to emit (default `'debug'`). */
+  level?: LogLevel;
+  /** Writable target (default `process.stdout`). */
+  stream?: JsonLogStream;
+  /** Probability that a debug call is emitted, in [0, 1]. Defaults to 1. */
+  debugSampleRate?: number;
+  /** Alias for `debugSampleRate`. */
+  sampleRate?: number;
+  /** Disable ANSI colour codes. Defaults to `false`. */
+  noColor?: boolean;
+}
+
+/**
+ * Create a human-readable logger for local development. Each line contains an
+ * ISO timestamp, a coloured level label, the message and any structured fields.
+ *
+ * @example
+ * ```ts
+ * const logger = prettyLogger({ level: 'info' });
+ * logger.info('compliance check passed', { adapter: 'sep12' });
+ * ```
+ */
+export function prettyLogger(options: PrettyLoggerOptions = {}): Logger {
+  const minLevel = options.level ?? 'debug';
+  const minRank = LOG_LEVEL_RANK[minLevel];
+  const sampleRate = resolveDebugSampleRate({
+    debugSampleRate: options.debugSampleRate,
+    sampleRate: options.sampleRate,
+  });
+  const stream: JsonLogStream =
+    options.stream ?? ({ write: (s: string) => process.stdout.write(s) } as JsonLogStream);
+  const colour = !options.noColor;
+  const emit = (level: LogLevel, args: unknown[]): void => {
+    if (LOG_LEVEL_RANK[level] < minRank) return;
+    if (level === 'debug' && !(sampleRate >= 1 || (sampleRate > 0 && Math.random() < sampleRate))) {
+      return;
+    }
+    const { msg, context } = argsToRecord(args);
+    const traceContext = getActiveSpanContext();
+    const traceFields =
+      traceContext?.traceId && traceContext.spanId
+        ? { traceId: traceContext.traceId, spanId: traceContext.spanId }
+        : {};
+    stream.write(
+      formatPrettyLine(level, msg, { ...context, ...traceFields }, Date.now(), colour),
+    );
+  };
+  return {
+    debug: (...args: unknown[]) => emit('debug', args),
+    info: (...args: unknown[]) => emit('info', args),
+    warn: (...args: unknown[]) => emit('warn', args),
+    error: (...args: unknown[]) => emit('error', args),
+  };
+}
+
+/** Whether pretty output is requested via the `LOG_PRETTY` environment variable. */
+function envPrettyEnabled(): boolean {
+  return process.env.LOG_PRETTY === '1';
 }

@@ -27,9 +27,16 @@ export interface HorizonEventSourceOptions {
   limit?: number;
   /** Injectable fetch (defaults to global `fetch`); used by tests to mock Horizon. */
   fetchFn?: typeof fetch;
-  /** Request timeout in milliseconds. Defaults to no timeout. */
+  /**
+   * Request timeout in milliseconds. Defaults to 30 000 (30s) so a node that
+   * accepts the connection but never answers cannot hang the listener.
+   * Pass `0` (or `Infinity`) to disable the timeout.
+   */
   timeoutMs?: number;
 }
+
+/** Default per-request timeout applied when `timeoutMs` is not provided. */
+const DEFAULT_TIMEOUT_MS = 30_000;
 
 /**
  * An {@link EventSource} backed by Horizon's classic operations/effects
@@ -57,9 +64,11 @@ export interface HorizonEventSourceOptions {
  */
 export class HorizonEventSource implements EventSource {
   private readonly options: Required<
-    Pick<HorizonEventSourceOptions, 'horizonUrl' | 'endpoint' | 'limit'>
+    Pick<HorizonEventSourceOptions, 'horizonUrl' | 'endpoint' | 'limit' | 'timeoutMs'>
   > &
     HorizonEventSourceOptions;
+
+  private stopController: AbortController | null = null;
 
   constructor(options: HorizonEventSourceOptions) {
     if (!options.horizonUrl) {
@@ -69,7 +78,17 @@ export class HorizonEventSource implements EventSource {
       ...options,
       endpoint: options.endpoint ?? 'operations',
       limit: options.limit ?? 10,
+      timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     };
+  }
+
+  /**
+   * Interrupt any in-flight `getEvents` request. Pending calls reject with an
+   * abort error instead of waiting for the node to answer.
+   */
+  stop(): void {
+    this.stopController?.abort();
+    this.stopController = null;
   }
 
   private collectionPath(): string {
@@ -110,25 +129,75 @@ export class HorizonEventSource implements EventSource {
     if (cursor) params.set('cursor', cursor);
     const url = `${this.collectionPath()}?${params.toString()}`;
 
-    const fetchPromise = fetchFn(url, { headers: { Accept: 'application/json' } });
-    const response = this.options.timeoutMs
-      ? await Promise.race([
-          fetchPromise,
-          new Promise<never>((_, reject) =>
-            setTimeout(
-              () => reject(new Error(`Horizon request timeout after ${this.options.timeoutMs}ms`)),
-              this.options.timeoutMs,
-            ),
-          ),
-        ])
-      : await fetchPromise;
+    const controller = new AbortController();
+    this.stopController = controller;
+    const { signal } = controller;
+
+    const fetchPromise = fetchFn(url, {
+      headers: { Accept: 'application/json' },
+      signal,
+    });
+
+    const racers: Promise<Response>[] = [fetchPromise];
+
+    const timeoutMs = this.options.timeoutMs;
+    if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+      racers.push(
+        new Promise<never>((_, reject) => {
+          const timer = setTimeout(() => {
+            controller.abort();
+            reject(new Error(`Horizon request timeout after ${timeoutMs}ms`));
+          }, timeoutMs);
+          // Do not keep the event loop alive solely for the timeout.
+          if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
+            (timer as { unref?: () => void }).unref?.();
+          }
+        }),
+      );
+    }
+
+    racers.push(
+      new Promise<never>((_, reject) => {
+        if (signal.aborted) {
+          reject(new Error('horizon-listener: request aborted by stop()'));
+          return;
+        }
+        signal.addEventListener(
+          'abort',
+          () => reject(new Error('horizon-listener: request aborted by stop()')),
+          { once: true },
+        );
+      }),
+    );
+
+    let response: Response;
+    try {
+      response = await Promise.race(racers);
+    } finally {
+      if (this.stopController === controller) {
+        this.stopController = null;
+      }
+    }
 
     if (!response.ok) {
       throw new Error(
         `horizon-listener: Horizon request failed with status ${response.status} for ${this.options.endpoint}`,
       );
     }
-    const body = (await response.json()) as {
+    const body = (await Promise.race([
+      response.json(),
+      new Promise<never>((_, reject) => {
+        if (signal.aborted) {
+          reject(new Error('horizon-listener: request aborted by stop()'));
+          return;
+        }
+        signal.addEventListener(
+          'abort',
+          () => reject(new Error('horizon-listener: request aborted by stop()')),
+          { once: true },
+        );
+      }),
+    ])) as {
       _embedded?: { records?: HorizonRecord[] };
     };
     const records = body._embedded?.records ?? [];

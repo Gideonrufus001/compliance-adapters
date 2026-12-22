@@ -3,7 +3,12 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { CursorOutOfRangeError, type EventSource, type RawContractEvent } from './eventSource';
+import {
+  CursorOutOfRangeError,
+  StartLedgerInFutureError,
+  type EventSource,
+  type RawContractEvent,
+} from './eventSource';
 import { computeBackoffDelayMs, type BackoffOptions } from '@compliance-adapters/backoff';
 import { type AnyMetricsRegistry, NoopMetricsRegistry } from './metrics';
 import { type AnyTracer, NoopTracer, type TracingContext } from './tracing';
@@ -12,6 +17,21 @@ import { type Logger, consoleLogger } from '@compliance-adapters/logger';
 // Re-export so existing consumers that imported Logger from this module
 // continue to compile without changes.
 export type { Logger };
+
+/**
+ * Persists the polling cursor so a listener can resume where it left off after
+ * a restart. `load()` is called once when the listener starts; `save(cursor)`
+ * is called after each successfully processed page.
+ *
+ * Delivery is **at-least-once**: the cursor is only saved after a page has been
+ * fully processed, so a crash between processing a page and saving the cursor
+ * (or a failed `save`) causes that page to be re-delivered on the next start.
+ * Consumers must therefore make `onEvent` idempotent.
+ */
+export interface CursorStore {
+  load(): Promise<string | undefined> | string | undefined;
+  save(cursor: string): Promise<void> | void;
+}
 
 export interface HorizonListenerOptions {
   eventSource: EventSource;
@@ -52,7 +72,8 @@ export interface HorizonListenerOptions {
   // When set, the listener pages through all historical events from this ledger
   // before entering normal live polling. Each page is consumed immediately
   // (without sleeping pollIntervalMs between pages); the listener only switches
-  // to interval-based polling once a page returns zero events.
+  // to interval-based polling once the returned cursor has reached
+  // `latestLedger` (an empty page alone does not mean backfill is complete).
   startLedger?: number;
   // 'poll' (default): fixed-interval polling, always sleeps pollIntervalMs
   // between each call regardless of whether events were returned.
@@ -100,8 +121,30 @@ export interface HorizonListenerOptions {
    * - `'fail'` (default): stop and reject `start()` with the typed error.
    * - `'skipToOldest'`: log the gap size and resume from the oldest available
    *   ledger (requires an event source implementing `resetToLedger`).
+   *
+   * This option only applies to pruned history (a cursor below the oldest
+   * available ledger). A `startLedger` ahead of the network
+   * ({@link StartLedgerInFutureError}) always fails, regardless of this setting.
    */
   onGap?: 'fail' | 'skipToOldest';
+  /**
+   * Optional cursor store used to resume after a restart. When `load()` returns
+   * a cursor it takes precedence over `startLedger`; `save(cursor)` is called
+   * after each successfully processed page.
+   *
+   * Delivery is at-least-once: a crash between processing a page and saving the
+   * cursor re-delivers that page, so `onEvent` should be idempotent.
+   */
+  cursorStore?: CursorStore;
+  /**
+   * When `onEvent` fails and `onEventFailure` also throws (e.g. the dead-letter
+   * sink is full), the default is to keep the cursor on the current page and
+   * retry the page with backoff so the event is not lost. Set this to `true` to
+   * log the failure and advance the cursor anyway (the event is then dropped).
+   *
+   * @default false
+   */
+  continueOnFailureHandlerError?: boolean;
 }
 
 export interface StartOptions {
@@ -112,6 +155,17 @@ export interface StartOptions {
 // Below this, polling a remote Soroban RPC is almost certainly a misconfiguration
 // (e.g. `50` typed instead of `5000`) and risks provider rate-limiting.
 export const MIN_RECOMMENDED_POLL_INTERVAL_MS = 250;
+
+// Soroban RPC cursors are typically "<ledger>-<index>" (or a bare ledger
+// number). Returns the ledger position encoded in the cursor, or undefined
+// when the cursor is opaque.
+function parseCursorLedger(cursor: string | undefined): number | undefined {
+  if (!cursor) return undefined;
+  const match = /^(\d+)(?:-|$)/.exec(cursor.trim());
+  if (!match) return undefined;
+  const ledger = Number(match[1]);
+  return Number.isFinite(ledger) ? ledger : undefined;
+}
 
 const defaultSleep = (ms: number, signal?: AbortSignal): Promise<void> =>
   new Promise((resolve, reject) => {
@@ -176,6 +230,7 @@ export class HorizonListener {
 
   private cursor: string | undefined;
   private running = false;
+  private runPromise: Promise<void> | undefined;
   private attempt = 0;
   private backfilling = false;
   private sleepAbortController: AbortController | undefined;
@@ -204,6 +259,8 @@ export class HorizonListener {
     this.concurrency = Math.max(1, Math.floor(options.concurrency ?? 1));
     this.orderingKey = options.orderingKey ?? 'contract';
     this.onGap = options.onGap ?? 'fail';
+    this.cursorStore = options.cursorStore;
+    this.continueOnFailureHandlerError = options.continueOnFailureHandlerError ?? false;
     this.handler = this.onEvent;
   }
 
@@ -214,10 +271,16 @@ export class HorizonListener {
    * @throws {Error} When max retries are exceeded for consecutive polling failures.
    * This is an unrecoverable error that indicates the listener cannot continue.
    * @throws {CursorOutOfRangeError} When the cursor points at pruned history and `onGap` is `'fail'`.
+   * @throws {StartLedgerInFutureError} When `startLedger` is ahead of the network's latest ledger.
    *
    * Pass `{ signal }` to stop the listener via an AbortController; the returned
    * promise resolves once the loop has wound down. An already-aborted signal
    * makes this a no-op.
+   *
+   * Calling `start()` while the listener is already running does not start a
+   * second polling loop: it returns the promise of the in-flight run. If
+   * `stop()` was called, a subsequent `start()` waits for the previous loop to
+   * wind down before starting a new one.
    *
    * @example
    * ```ts
@@ -232,12 +295,21 @@ export class HorizonListener {
   async start(options: StartOptions = {}): Promise<void> {
     const { signal } = options;
     if (signal?.aborted) return;
+    if (this.runPromise) {
+      // Already running (or winding down): never start a second polling loop.
+      return this.runPromise;
+    }
     const onAbort = (): void => this.stop();
     signal?.addEventListener('abort', onAbort, { once: true });
+    const runPromise = this.run();
+    this.runPromise = runPromise;
     try {
-      await this.run();
+      await runPromise;
     } finally {
       signal?.removeEventListener('abort', onAbort);
+      if (this.runPromise === runPromise) {
+        this.runPromise = undefined;
+      }
     }
   }
 
@@ -317,6 +389,15 @@ export class HorizonListener {
     this.running = true;
     this.attempt = 0;
 
+    if (this.cursorStore) {
+      const stored = await this.cursorStore.load();
+      if (stored != null) {
+        this.cursor = stored;
+        this.backfilling = false;
+        this.logger.info('horizon-listener: resumed from stored cursor', stored);
+      }
+    }
+
     while (this.running) {
       // ── rpc_poll span ────────────────────────────────────────────────────
       const pollSpan = this.tracer.startSpan('rpc_poll');
@@ -334,6 +415,16 @@ export class HorizonListener {
         this.attempt += 1;
         pollSpan.setAttribute('poll.attempt', this.attempt);
         pollSpan.end('error', err instanceof Error ? err : new Error(String(err)));
+
+        if (err instanceof StartLedgerInFutureError) {
+          this.running = false;
+          this.logger.error(
+            `horizon-listener: startLedger ${err.requested} is ahead of the network's latest ` +
+              `ledger ${err.latestLedger}; refusing to replay history`,
+            err,
+          );
+          throw err;
+        }
 
         if (err instanceof CursorOutOfRangeError) {
           if (
@@ -402,21 +493,59 @@ export class HorizonListener {
       this.attempt = 0;
 
       const relayContext = { traceId: pollSpan.traceId, spanId: pollSpan.spanId };
-      await this.processPage(response.events, relayContext);
+      const pageOutcome = await this.processPage(response.events, relayContext);
+
+      if (pageOutcome === 'retry') {
+        // A failure handler threw and the caller wants to retry rather than
+        // drop the event: keep the cursor on the current page and back off.
+        this.attempt += 1;
+        this.metrics.counter.inc('event_relay', 'failure_handler_error');
+        this.logger.warn(
+          `horizon-listener: onEventFailure threw; retrying page (attempt ${this.attempt}/${this.maxRetries})`,
+        );
+        if (this.attempt >= this.maxRetries) {
+          this.running = false;
+          throw new Error(
+            `horizon-listener: giving up after ${this.attempt} consecutive failed polls`,
+          );
+        }
+        const delayMs = computeBackoffDelayMs(this.attempt - 1, this.backoffOptions);
+        this.sleepAbortController = new AbortController();
+        try {
+          await this.sleep(delayMs, this.sleepAbortController.signal);
+        } catch (sleepErr) {
+          if (this.sleepAbortController.signal.aborted) {
+            break;
+          }
+          throw sleepErr;
+        } finally {
+          this.sleepAbortController = undefined;
+        }
+        continue;
+      }
 
       this.cursor = response.nextCursor;
+      if (this.cursorStore) {
+        await this.cursorStore.save(this.cursor);
+      }
 
-      if (response.latestLedger != null) {
-        // An empty page means we have caught up to the chain head.
-        const processed = response.events.length
-          ? response.events[response.events.length - 1].ledger
-          : response.latestLedger;
-        this.metrics.setLedgerLag(Math.max(0, response.latestLedger - processed));
+      // Position of the returned cursor, used both for the lag metric and to
+      // decide whether backfill has actually reached the chain head. An empty
+      // page can still carry an advanced cursor while more ledgers remain, so
+      // page emptiness alone must not end backfill.
+      const cursorLedger = this.resolveCursorLedger(response);
+      const caughtUp =
+        response.latestLedger == null ||
+        cursorLedger == null ||
+        cursorLedger >= response.latestLedger;
+
+      if (response.latestLedger != null && cursorLedger != null) {
+        this.metrics.setLedgerLag(Math.max(0, response.latestLedger - cursorLedger));
       }
       this.logger.debug('horizon-listener: cursor advanced', this.cursor);
 
       if (this.backfilling) {
-        if (response.events.length === 0) {
+        if (caughtUp) {
           this.backfilling = false;
           this.logger.info('horizon-listener: backfill complete, switching to live polling');
         } else {
@@ -454,18 +583,34 @@ export class HorizonListener {
     }
   }
 
+  // Determines the ledger position represented by a getEvents response.
+  // Prefers the ledger encoded in the returned cursor (which advances even on
+  // empty pages), falling back to the last event's ledger when the cursor is
+  // opaque.
+  private resolveCursorLedger(response: {
+    events: RawContractEvent[];
+    nextCursor: string;
+  }): number | undefined {
+    const fromCursor = parseCursorLedger(response.nextCursor);
+    if (fromCursor != null) return fromCursor;
+    const lastEvent = response.events[response.events.length - 1];
+    return lastEvent?.ledger;
+  }
+
   // Processes a page of events. Events with the same ordering key run in
   // sequence; distinct keys run in parallel up to `concurrency`. Resolves only
   // once every event has been handled, so the caller can safely advance the cursor.
   private async processPage(
     events: RawContractEvent[],
     relayContext: TracingContext,
-  ): Promise<void> {
+  ): Promise<'ok' | 'retry'> {
     if (this.concurrency <= 1) {
       for (const event of events) {
-        await this.processEvent(event, relayContext);
+        if ((await this.processEvent(event, relayContext)) === 'retry') {
+          return 'retry';
+        }
       }
-      return;
+      return 'ok';
     }
 
     const lanes = new Map<string, RawContractEvent[]>();
@@ -477,17 +622,26 @@ export class HorizonListener {
     });
 
     const queue = [...lanes.values()];
+    let retry = false;
     const worker = async (): Promise<void> => {
       for (let lane = queue.shift(); lane; lane = queue.shift()) {
         for (const event of lane) {
-          await this.processEvent(event, relayContext);
+          if (retry) return;
+          if ((await this.processEvent(event, relayContext)) === 'retry') {
+            retry = true;
+            return;
+          }
         }
       }
     };
     await Promise.all(Array.from({ length: Math.min(this.concurrency, queue.length) }, worker));
+    return retry ? 'retry' : 'ok';
   }
 
-  private async processEvent(event: RawContractEvent, relayContext: TracingContext): Promise<void> {
+  private async processEvent(
+    event: RawContractEvent,
+    relayContext: TracingContext,
+  ): Promise<'ok' | 'retry'> {
     const relayStart = Date.now();
     // ── event_relay span ───────────────────────────────────────────────
     // Parent is the poll span so spans form a coherent tree:
@@ -548,9 +702,16 @@ export class HorizonListener {
           await this.onEventFailure(event, eventError);
         } catch (failureErr) {
           this.logger.error('horizon-listener: onEventFailure handler threw', failureErr);
+          if (!this.continueOnFailureHandlerError) {
+            // Do not advance the cursor: the event was neither delivered nor
+            // stored. The caller retries the page with backoff.
+            return 'retry';
+          }
+          this.metrics.counter.inc('event_relay', 'failure_handler_error');
         }
       }
     }
+    return 'ok';
   }
 
   /**
@@ -564,6 +725,15 @@ export class HorizonListener {
   stop(): void {
     this.running = false;
     this.sleepAbortController?.abort();
+  }
+
+  /**
+   * Stops the listener and waits for the in-flight loop to wind down. A
+   * subsequent `start()` also waits for the previous loop to finish.
+   */
+  async stopAndWait(): Promise<void> {
+    this.stop();
+    await this.runPromise;
   }
 
   /**

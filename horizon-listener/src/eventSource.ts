@@ -33,18 +33,58 @@ export class CursorOutOfRangeError extends Error {
   }
 }
 
+/**
+ * Raised when the requested `startLedger` (or cursor ledger) is ahead of the
+ * latest ledger known to the RPC node. This is a configuration error, not a
+ * retention gap: retrying or skipping to `oldestAvailable` would replay the
+ * whole retention window, so the listener fails fast instead.
+ */
+export class StartLedgerAheadOfNetworkError extends Error {
+  readonly requested: string | number | undefined;
+  readonly latestLedger: number | undefined;
+
+  constructor(
+    requested: string | number | undefined,
+    latestLedger: number | undefined,
+    cause?: unknown,
+  ) {
+    super(
+      `horizon-listener: requested ${requested ?? 'position'} is ahead of the network` +
+        (latestLedger != null ? ` (latest ledger: ${latestLedger})` : ''),
+    );
+    this.name = 'StartLedgerAheadOfNetworkError';
+    this.requested = requested;
+    this.latestLedger = latestLedger;
+    if (cause !== undefined) (this as { cause?: unknown }).cause = cause;
+  }
+}
+
 const OUT_OF_RANGE_PATTERN =
   /out of range|ledger range|outside (of )?the (retention|ledger)|pruned|older than the oldest/i;
 
 /**
- * Converts a Soroban RPC "out of range" error into a {@link CursorOutOfRangeError};
- * returns undefined for any other error.
+ * Extracts the ledger sequence encoded in a cursor (`<ledger>-<index>`), if any.
+ */
+function ledgerFromCursor(cursor: string | number | undefined): number | undefined {
+  if (typeof cursor === 'number') return cursor;
+  if (typeof cursor !== 'string') return undefined;
+  const match = /^(\d+)-/.exec(cursor);
+  return match ? Number(match[1]) : undefined;
+}
+
+/**
+ * Converts a Soroban RPC "out of range" error into a
+ * {@link CursorOutOfRangeError} (cursor/startLedger too old) or a
+ * {@link StartLedgerAheadOfNetworkError} (requested ledger above the latest
+ * ledger in the RPC's reported range); returns undefined for any other error.
  */
 export function toCursorOutOfRangeError(
   err: unknown,
   requested: string | number | undefined,
-): CursorOutOfRangeError | undefined {
-  if (err instanceof CursorOutOfRangeError) return err;
+): CursorOutOfRangeError | StartLedgerAheadOfNetworkError | undefined {
+  if (err instanceof CursorOutOfRangeError || err instanceof StartLedgerAheadOfNetworkError) {
+    return err;
+  }
   const e = err as {
     message?: unknown;
     code?: unknown;
@@ -53,7 +93,13 @@ export function toCursorOutOfRangeError(
   const message = String(e?.response?.data?.error?.message ?? e?.message ?? err ?? '');
   if (!OUT_OF_RANGE_PATTERN.test(message)) return undefined;
   const range = /(\d+)\s*-\s*(\d+)/.exec(message);
-  return new CursorOutOfRangeError(requested, range ? Number(range[1]) : undefined, err);
+  const oldest = range ? Number(range[1]) : undefined;
+  const latest = range ? Number(range[2]) : undefined;
+  const requestedLedger = ledgerFromCursor(requested);
+  if (latest != null && requestedLedger != null && requestedLedger > latest) {
+    return new StartLedgerAheadOfNetworkError(requested, latest, err);
+  }
+  return new CursorOutOfRangeError(requested, oldest, err);
 }
 
 /**
@@ -173,9 +219,17 @@ export interface RpcEventSourceOptions {
   // first cursor-less getEvents call throws a descriptive error rather than
   // falling back to ledger 0, which real RPC nodes reject.
   startLedger?: number;
-  // Optional timeout in milliseconds for the RPC getEvents call.
-  // If the call takes longer than this, it will be rejected.
-  // Left undefined, no timeout is applied (relies on SDK's default).
+  /**
+   * Timeout in milliseconds for each RPC `getEvents` call. If the call takes
+   * longer than this, it is rejected with an error and the listener can retry
+   * or fail over.
+   *
+   * Defaults to `30000` (30 seconds) so a node that accepts the connection but
+   * never answers cannot hang the listener indefinitely.
+   *
+   * Pass `0` or `Infinity` to disable the timeout entirely (the request then
+   * relies on the SDK/transport's own timeout, if any).
+   */
   timeoutMs?: number;
   /**
    * 'none' (default): topics are `String()`-ed and `value` is the raw SDK
@@ -197,11 +251,20 @@ export interface RpcEventSourceOptions {
    * `diagnostic`, or `all` (no type restriction).
    */
   eventType?: RpcEventType;
+  /**
+   * Page size sent as `pagination.limit` on every getEvents request. Must be
+   * an integer between 1 and 10000 (the range Soroban RPC accepts). Left
+   * undefined, the RPC default is used.
+   */
+  limit?: number;
 }
 
 export type RpcEventType = 'contract' | 'system' | 'diagnostic' | 'all';
 
 const EVENT_TYPES: readonly RpcEventType[] = ['contract', 'system', 'diagnostic', 'all'];
+
+/** Default per-request timeout for RPC `getEvents` calls (30 seconds). */
+const DEFAULT_TIMEOUT_MS = 30_000;
 
 // Real Soroban RPC request/response shapes vary slightly by SDK minor version and
 // require live network access to validate, so this class is intentionally kept out
@@ -251,6 +314,8 @@ export class RpcEventSource implements EventSource {
   private urlIndex = 0;
   private consecutiveFailures = 0;
   private failedOverAt = 0;
+  private stopped = false;
+  private readonly stopController = new AbortController();
 
   constructor(options: RpcEventSourceOptions) {
     this.rpcUrls = options.rpcUrls?.length
@@ -269,6 +334,26 @@ export class RpcEventSource implements EventSource {
       throw new Error(
         'horizon-listener: RpcEventSource requires at least one contract ID (contractIds array cannot be empty)',
       );
+    }
+    if (options.contractIds.length > MAX_CONTRACT_IDS) {
+      throw new Error(
+        `horizon-listener: RpcEventSource supports at most ${MAX_CONTRACT_IDS} contract IDs ` +
+          `(${MAX_FILTERS_PER_REQUEST} filters x ${MAX_CONTRACT_IDS_PER_FILTER} contract IDs per filter); ` +
+          `received ${options.contractIds.length}. Split the listener across multiple instances.`,
+      );
+    }
+    if (options.limit !== undefined) {
+      if (
+        typeof options.limit !== 'number' ||
+        !Number.isInteger(options.limit) ||
+        options.limit < MIN_PAGE_LIMIT ||
+        options.limit > MAX_PAGE_LIMIT
+      ) {
+        throw new Error(
+          `horizon-listener: RpcEventSource invalid limit "${String(options.limit)}" ` +
+            `(expected an integer between ${MIN_PAGE_LIMIT} and ${MAX_PAGE_LIMIT})`,
+        );
+      }
     }
     if (options.topics !== undefined) {
       if (!Array.isArray(options.topics)) {
@@ -300,9 +385,11 @@ export class RpcEventSource implements EventSource {
   }
 
   /**
-   * Builds the `filters` array sent with every getEvents request.
+   * Builds the `filters` array sent with every getEvents request. Contract IDs
+   * are chunked into groups of at most 5, one filter per group (Soroban RPC
+   * accepts at most 5 contract IDs per filter and 5 filters per request).
    *
-   * @returns A single-element array describing the contract IDs, event type,
+   * @returns One filter per chunk of contract IDs, each carrying the event type
    *   and (if configured) topic filters.
    *
    * @example
@@ -318,12 +405,18 @@ export class RpcEventSource implements EventSource {
    */
   buildFilters(): Record<string, unknown>[] {
     const eventType = this.options.eventType ?? 'contract';
-    const filter: Record<string, unknown> = { contractIds: this.options.contractIds };
-    if (eventType !== 'all') filter.type = eventType;
-    if (this.options.topics && this.options.topics.length > 0) {
-      filter.topics = this.options.topics;
+    const filters: Record<string, unknown>[] = [];
+    for (let i = 0; i < this.options.contractIds.length; i += MAX_CONTRACT_IDS_PER_FILTER) {
+      const filter: Record<string, unknown> = {
+        contractIds: this.options.contractIds.slice(i, i + MAX_CONTRACT_IDS_PER_FILTER),
+      };
+      if (eventType !== 'all') filter.type = eventType;
+      if (this.options.topics && this.options.topics.length > 0) {
+        filter.topics = this.options.topics;
+      }
+      filters.push(filter);
     }
-    return [filter];
+    return filters;
   }
 
   /** The RPC endpoint currently in use (changes on failover). */
@@ -334,6 +427,22 @@ export class RpcEventSource implements EventSource {
   /** Restart from `ledger` on the next cursor-less call (retention-gap recovery). */
   resetToLedger(ledger: number): void {
     this.startLedger = ledger;
+  }
+
+  /**
+   * Interrupts any in-flight `getEvents` request and prevents new ones from
+   * being issued. A pending call rejects promptly with an abort error instead
+   * of waiting for the RPC node (or the timeout) to respond.
+   */
+  stop(): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    this.stopController.abort();
+  }
+
+  /** Whether {@link stop} has been called. */
+  get isStopped(): boolean {
+    return this.stopped;
   }
 
   private getServer(): rpc.Server {
@@ -362,8 +471,9 @@ export class RpcEventSource implements EventSource {
    *   first call (requires `startLedger` to have been configured).
    * @returns The decoded events, the cursor to resume from, and optionally the
    *   latest ledger known to the RPC node.
-   * @throws If called without a cursor before `startLedger` was configured, or
-   *   if the request exceeds the configured `timeoutMs`.
+   * @throws If called without a cursor before `startLedger` was configured, if
+   *   the request exceeds the configured `timeoutMs` (default 30s), or if
+   *   {@link stop} is called while the request is in flight.
    *
    * @example
    * ```ts
@@ -381,6 +491,9 @@ export class RpcEventSource implements EventSource {
   async getEvents(
     cursor: string | undefined,
   ): Promise<{ events: RawContractEvent[]; nextCursor: string; latestLedger?: number }> {
+    if (this.stopped) {
+      throw new Error('horizon-listener: RpcEventSource has been stopped');
+    }
     // Return to a healthy primary once the cooldown has elapsed.
     if (
       this.urlIndex !== 0 &&
@@ -420,38 +533,58 @@ export class RpcEventSource implements EventSource {
 
     const server = this.getServer();
 
+    const pagination =
+      this.options.limit !== undefined ? { pagination: { limit: this.options.limit } } : {};
     const request = (
       cursor
         ? {
             cursor,
             filters: this.buildFilters(),
+            ...pagination,
           }
         : {
             startLedger: this.startLedger,
             filters: this.buildFilters(),
+            ...pagination,
           }
     ) as GetEventsRequest;
 
     const getEventsPromise = server.getEvents(request);
 
-    let response: GetEventsResponse;
-    if (this.options.timeoutMs) {
-      // The Stellar SDK does not expose an AbortSignal on getEvents. Attach a
-      // rejection handler to the in-flight request so a late failure after the
-      // timeout cannot become an unhandled rejection for the process.
-      void getEventsPromise.catch(() => undefined);
+    // The Stellar SDK does not expose an AbortSignal on getEvents. Attach a
+    // rejection handler to the in-flight request so a late failure after the
+    // timeout or stop cannot become an unhandled rejection for the process.
+    void getEventsPromise.catch(() => undefined);
 
+    const timeoutMs = this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const timeoutEnabled = Number.isFinite(timeoutMs) && timeoutMs > 0;
+
+    let response: GetEventsResponse;
+    if (timeoutEnabled || !this.stopped) {
       let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        timeoutHandle = setTimeout(
-          () => reject(new Error(`RPC getEvents timeout after ${this.options.timeoutMs}ms`)),
-          this.options.timeoutMs,
-        );
+      let onAbort: (() => void) | undefined;
+
+      const guardPromise = new Promise<never>((_, reject) => {
+        if (timeoutEnabled) {
+          timeoutHandle = setTimeout(
+            () => reject(new Error(`RPC getEvents timeout after ${timeoutMs}ms`)),
+            timeoutMs,
+          );
+        }
+        if (this.stopController.signal.aborted) {
+          reject(new Error('horizon-listener: RpcEventSource stopped while awaiting getEvents'));
+          return;
+        }
+        onAbort = () =>
+          reject(new Error('horizon-listener: RpcEventSource stopped while awaiting getEvents'));
+        this.stopController.signal.addEventListener('abort', onAbort, { once: true });
       });
+
       try {
-        response = await Promise.race([getEventsPromise, timeoutPromise]);
+        response = await Promise.race([getEventsPromise, guardPromise]);
       } finally {
         if (timeoutHandle) clearTimeout(timeoutHandle);
+        if (onAbort) this.stopController.signal.removeEventListener('abort', onAbort);
       }
     } else {
       response = await getEventsPromise;
@@ -479,6 +612,11 @@ export class RpcEventSource implements EventSource {
       };
     });
 
+    // Always surface the cursor returned by the RPC, including on empty pages:
+    // the node may advance the cursor past ledgers that held no matching events
+    // while more ledgers remain, so the listener must compare the cursor
+    // position against `latestLedger` rather than treating an empty page as
+    // caught up.
     const responseCursor = (response as unknown as { cursor?: string }).cursor;
     const nextCursor =
       responseCursor ?? (events.length > 0 ? events[events.length - 1].id : (cursor ?? ''));

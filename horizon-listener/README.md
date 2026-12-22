@@ -128,7 +128,8 @@ listener.start().catch((err) => {
 
 `listenerOptions` accepts every `HorizonListenerOptions` field except
 `eventSource` and `onEvent` (e.g. `mode`, `maxRetries`, `logger`,
-`onEventFailure`, `metrics`, `tracer`).
+`onEventFailure`, `cursorStore`, `continueOnFailureHandlerError`, `metrics`,
+`tracer`).
 
 ## Tailing decoded events from the CLI
 
@@ -241,6 +242,52 @@ const eventSource = new RpcEventSource({ rpcUrl, networkPassphrase, contractIds,
 ```
 
 Non-string topic segments are JSON-encoded so `topic` stays `string[]`.
+
+## Resuming after a restart (`cursorStore`)
+
+By default the polling cursor lives in memory only, so a restarted listener
+starts again from `startLedger` — replaying events, or failing outright once
+that ledger has fallen out of the RPC node's retention window. Pass a
+`cursorStore` to persist progress and resume where you left off:
+
+```ts
+import { FileCursorStore, HorizonListener } from 'horizon-listener';
+
+const listener = new HorizonListener({
+  eventSource,
+  onEvent: async (event) => { await webhook.send(event); },
+  cursorStore: new FileCursorStore('/var/lib/horizon-listener/cursor'),
+});
+```
+
+A cursor store is any object implementing:
+
+```ts
+interface CursorStore {
+  load(): Promise<string | null | undefined> | string | null | undefined;
+  save(cursor: string): Promise<void> | void;
+}
+```
+
+- On `start()`, the listener calls `load()`. If it returns a cursor, polling
+  resumes from it and `startLedger` is ignored; otherwise the first query is
+  cursor-less and starts at `startLedger`.
+- After each fully processed page, the listener calls `save(cursor)` with the
+  new cursor. The next page is not fetched until `save()` resolves.
+- `FileCursorStore` writes the cursor to the given file path atomically
+  (temp file + rename) so a crash mid-write cannot corrupt it. The directory
+  must already exist and be writable.
+
+### Delivery semantics: at-least-once
+
+With a cursor store the listener is **at-least-once**, not exactly-once. The
+cursor is saved only after a page has been processed, so a crash or restart
+between processing a page and saving its cursor causes that page to be
+delivered again. Consumers must therefore be idempotent — for example by
+deduplicating on the event id (the same value sent in the webhook
+`Idempotency-Key` header). A cursor store does not remove duplicates; it
+prevents the much larger replay (or retention-window failure) that comes from
+restarting at `startLedger`.
 
 ## Polling mode vs stream mode
 
@@ -394,7 +441,12 @@ app.listen(4000);
 
 If `signingSecret` is omitted, `HttpWebhookSender` sends requests without
 `X-Timestamp` or `X-Signature` headers, exactly as before this feature was
-added.
+added. An empty (or whitespace-only) `signingSecret` — including an empty entry
+in a rotation array — throws at construction: it almost always means
+`WEBHOOK_SIGNING_SECRET` was never set, and silently sending unsigned requests
+would only surface once receivers start enforcing signatures.
+`verifyWebhookSignature` likewise rejects empty secrets instead of accepting
+signatures computed with the empty key.
 
 ### Secret rotation runbook
 
@@ -411,11 +463,31 @@ signatureHeader, secrets)` helper, which accepts a list of secrets.
 No delivery fails at any step, because there is always a signature the
 receiver accepts.
 
+## Webhook payload schema
+
+Every HTTP delivery body carries a `schemaVersion` field alongside the payload
+itself — `{ "schemaVersion": 1, "event": ... }` for single-event deliveries and
+`{ "schemaVersion": 1, "events": [...] }` for batches — matching the
+`X-Compliance-Schema-Version` header and the JSON Schema committed at
+[`schemas/v1.json`](./schemas/v1.json). Receivers that validate deliveries
+against that schema can branch on the version before parsing the payload, and
+the field keeps the HTTP transport aligned with the Kafka envelope, which has
+always carried `schemaVersion`.
+
 ## Idempotency-Key header
 
 Every delivery carries `Idempotency-Key: <event.id>`. The value is the same on
 every retry of one event, so receivers can deduplicate on it. Batched
 deliveries use a stable SHA-256-derived key over the batch's event ids.
+
+## Credential-safe error reporting
+
+Webhook providers commonly put the credential in the URL itself, either as a
+query parameter (`https://x.test/h?token=SECRET`) or as userinfo
+(`https://user:pass@x.test/h`). Delivery errors and the `webhook.url` span
+attribute therefore report only the origin and path
+(`https://x.test/h`), so credentials never reach logs, traces or dead-letter
+entries. The full URL is still used for the request itself.
 
 ## Batched deliveries
 
@@ -425,7 +497,8 @@ Batching is opt-in:
 const sender = new HttpWebhookSender({ url, batchSize: 50, batchMaxWaitMs: 500 });
 ```
 
-With `batchSize > 1`, events are buffered and POSTed as `{ "events": [...] }`
+With `batchSize > 1`, events are buffered and POSTed as
+`{ "schemaVersion": 1, "events": [...] }`
 when the buffer reaches `batchSize` or `batchMaxWaitMs` elapses. The signature
 covers the whole body and the batch is retried as a unit; each `send()`
 promise settles with its batch. Call `await sender.stop()` (or `flush()`) on
@@ -445,6 +518,56 @@ process manager would be responsible for restarting the process.
 
 Individual `onEvent` handler errors are caught and logged without stopping
 the polling loop, so one bad event doesn't take down the whole listener.
+
+If `onEvent` throws and the `onEventFailure` handler **also** throws (for
+example because the dead-letter disk is full), the event has been neither
+delivered nor stored. By default the listener does **not** advance the cursor
+past that page: it keeps the current cursor, backs off, and retries the page,
+so the event is not silently lost. Each such occurrence is counted in the
+metrics as an `event_relay` failure with outcome `failure` (and logged at
+`error` level).
+
+If you would rather keep moving and accept the loss (for example when the
+failure handler is best-effort), opt in with:
+
+```ts
+new HorizonListener({
+  eventSource,
+  onEvent,
+  onEventFailure,
+  continueOnFailureHandlerError: true, // default: false
+});
+```
+
+With `continueOnFailureHandlerError: true` the listener logs the error, counts
+it in the metrics, and advances the cursor as before.
+
+## RPC request timeout
+
+`RpcEventSource` applies a timeout to every `getEvents` call so a node that
+accepts the connection but never answers cannot hang the listener. The default
+is **30 seconds** (`timeoutMs: 30_000`). When the timeout fires the call
+rejects, which is handled like any other poll failure (logged, backed off,
+retried up to `maxRetries`).
+
+`stop()` also interrupts a pending `getEvents` call: the in-flight request is
+raced against the stop signal, so `listener.stop()` returns promptly even if
+the RPC node is unresponsive.
+
+To disable the timeout entirely, pass `timeoutMs: 0` (or `Infinity`):
+
+```ts
+new RpcEventSource({
+  rpcUrl,
+  networkPassphrase,
+  contractIds,
+  startLedger,
+  timeoutMs: 0, // no timeout; not recommended for remote RPC nodes
+});
+```
+
+Disabling the timeout is only advisable against a local or otherwise trusted
+RPC endpoint; `stop()` still interrupts a pending call.
 
 ## Graceful shutdown
 

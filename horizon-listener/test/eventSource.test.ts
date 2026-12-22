@@ -335,6 +335,93 @@ describe('RpcEventSource', () => {
     expect(mockServer.getEvents).toHaveBeenCalled();
   });
 
+  it('applies a default ~30s timeout when timeoutMs is not provided', async () => {
+    jest.useFakeTimers();
+    try {
+      const mockServer = {
+        getEvents: jest.fn(() => new Promise(() => undefined)),
+      };
+
+      const source = new RpcEventSource({
+        startLedger: 1000,
+        rpcUrl: 'http://localhost:8000',
+        networkPassphrase: 'Test SDF Network ; September 2015',
+        contractIds: ['CTEST'],
+      });
+
+      (source as any).servers.set(source.activeRpcUrl, mockServer);
+
+      const promise = source.getEvents(undefined);
+      const assertion = expect(promise).rejects.toThrow('timeout');
+
+      // Should not have timed out before the default window elapses.
+      jest.advanceTimersByTime(29_000);
+      await Promise.resolve();
+
+      jest.advanceTimersByTime(1_000);
+      await assertion;
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('allows disabling the timeout with timeoutMs: 0', async () => {
+    jest.useFakeTimers();
+    try {
+      const mockServer = {
+        getEvents: jest.fn(() => {
+          return new Promise((resolve) => {
+            setTimeout(() => resolve({ events: [], cursor: 'late-cursor' }), 60_000);
+          });
+        }),
+      };
+
+      const source = new RpcEventSource({
+        startLedger: 1000,
+        rpcUrl: 'http://localhost:8000',
+        networkPassphrase: 'Test SDF Network ; September 2015',
+        contractIds: ['CTEST'],
+        timeoutMs: 0,
+      });
+
+      (source as any).servers.set(source.activeRpcUrl, mockServer);
+
+      const promise = source.getEvents(undefined);
+      jest.advanceTimersByTime(60_000);
+
+      const result = await promise;
+      expect(result.nextCursor).toBe('late-cursor');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('interrupts a hung getEvents call when stop() is called', async () => {
+    jest.useFakeTimers();
+    try {
+      const mockServer = {
+        getEvents: jest.fn(() => new Promise(() => undefined)),
+      };
+
+      const source = new RpcEventSource({
+        startLedger: 1000,
+        rpcUrl: 'http://localhost:8000',
+        networkPassphrase: 'Test SDF Network ; September 2015',
+        contractIds: ['CTEST'],
+      });
+
+      (source as any).servers.set(source.activeRpcUrl, mockServer);
+
+      const promise = source.getEvents(undefined);
+      const assertion = expect(promise).rejects.toThrow(/stop/i);
+
+      source.stop();
+      await assertion;
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('does not return empty cursor when response has no events and no cursor (issue #302)', async () => {
     const mockResponse = {
       events: [],
@@ -397,6 +484,178 @@ describe('RpcEventSource startLedger validation', () => {
       contractIds: ['CABC'],
     });
     await expect(source.getEvents(undefined)).rejects.toThrow(/requires `startLedger`/);
+  });
+});
+
+describe('RpcEventSource backfill progress (issue #1237)', () => {
+  it('keeps backfilling and reports non-zero lag when an empty page advances the cursor', async () => {
+    const mockServer = {
+      getEvents: jest.fn(() =>
+        Promise.resolve({
+          events: [],
+          cursor: '0000000000000000000-0000000000000000000',
+          latestLedger: 5000,
+        }),
+      ),
+    };
+
+    const source = new RpcEventSource({
+      startLedger: 1000,
+      rpcUrl: 'http://localhost:8000',
+      networkPassphrase: 'Test SDF Network ; September 2015',
+      contractIds: ['CTEST'],
+    });
+
+    (source as any).servers.set(source.activeRpcUrl, mockServer);
+
+    const result = await source.getEvents(undefined);
+
+    // The cursor advanced past the scanned range, so the listener is not caught up.
+    expect(result.nextCursor).toBe('0000000000000000000-0000000000000000000');
+    expect(result.latestLedger).toBe(5000);
+    expect(result.caughtUp).toBe(false);
+    expect(result.lag).toBeGreaterThan(0);
+  });
+});
+
+describe('RpcEventSource future startLedger (issue #1238)', () => {
+  it('raises a distinct future-startLedger error instead of a pruned-history gap', async () => {
+    const mockServer = {
+      getEvents: jest.fn(() =>
+        Promise.reject(
+          new Error('startLedger 9000 is greater than latest ledger 5000 (range 1-5000)'),
+        ),
+      ),
+    };
+
+    const source = new RpcEventSource({
+      startLedger: 9000,
+      rpcUrl: 'http://localhost:8000',
+      networkPassphrase: 'Test SDF Network ; September 2015',
+      contractIds: ['CTEST'],
+      onGap: 'skipToOldest',
+    });
+
+    (source as any).servers.set(source.activeRpcUrl, mockServer);
+
+    await expect(source.getEvents(undefined)).rejects.toThrow(/startLedger.*ahead|future/i);
+    // skipToOldest must not be applied for a future startLedger.
+    expect(mockServer.getEvents).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('RpcEventSource pagination limit (issue #1239)', () => {
+  it('rejects a limit outside the range accepted by the RPC', () => {
+    expect(
+      () =>
+        new RpcEventSource({
+          startLedger: 1000,
+          rpcUrl: 'http://localhost:8000',
+          networkPassphrase: 'Test SDF Network ; September 2015',
+          contractIds: ['CTEST'],
+          limit: 0,
+        }),
+    ).toThrow(/limit/i);
+
+    expect(
+      () =>
+        new RpcEventSource({
+          startLedger: 1000,
+          rpcUrl: 'http://localhost:8000',
+          networkPassphrase: 'Test SDF Network ; September 2015',
+          contractIds: ['CTEST'],
+          limit: 10001,
+        }),
+    ).toThrow(/limit/i);
+  });
+
+  it('sends pagination.limit on both initial and cursor-based requests', async () => {
+    const mockServer = {
+      getEvents: jest.fn(() => Promise.resolve({ events: [], cursor: 'next-cursor' })),
+    };
+
+    const source = new RpcEventSource({
+      startLedger: 1000,
+      rpcUrl: 'http://localhost:8000',
+      networkPassphrase: 'Test SDF Network ; September 2015',
+      contractIds: ['CTEST'],
+      limit: 250,
+    });
+
+    (source as any).servers.set(source.activeRpcUrl, mockServer);
+
+    await source.getEvents(undefined);
+    await source.getEvents('next-cursor');
+
+    expect(mockServer.getEvents).toHaveBeenCalledTimes(2);
+    expect(mockServer.getEvents.mock.calls[0][0].pagination).toEqual(
+      expect.objectContaining({ limit: 250 }),
+    );
+    expect(mockServer.getEvents.mock.calls[1][0].pagination).toEqual(
+      expect.objectContaining({ limit: 250 }),
+    );
+  });
+});
+
+describe('RpcEventSource contract filter splitting (issue #1240)', () => {
+  const makeContractIds = (count: number) =>
+    Array.from({ length: count }, (_, i) => `C${String(i).padStart(55, '0')}`);
+
+  it('splits 6 contract ids across two filters of at most 5', async () => {
+    const mockServer = {
+      getEvents: jest.fn(() => Promise.resolve({ events: [], cursor: 'next-cursor' })),
+    };
+
+    const source = new RpcEventSource({
+      startLedger: 1000,
+      rpcUrl: 'http://localhost:8000',
+      networkPassphrase: 'Test SDF Network ; September 2015',
+      contractIds: makeContractIds(6),
+    });
+
+    (source as any).servers.set(source.activeRpcUrl, mockServer);
+
+    await source.getEvents(undefined);
+
+    const filters = mockServer.getEvents.mock.calls[0][0].filters;
+    expect(filters).toHaveLength(2);
+    expect(filters[0].contractIds).toHaveLength(5);
+    expect(filters[1].contractIds).toHaveLength(1);
+  });
+
+  it('splits 25 contract ids across five filters of 5', async () => {
+    const mockServer = {
+      getEvents: jest.fn(() => Promise.resolve({ events: [], cursor: 'next-cursor' })),
+    };
+
+    const source = new RpcEventSource({
+      startLedger: 1000,
+      rpcUrl: 'http://localhost:8000',
+      networkPassphrase: 'Test SDF Network ; September 2015',
+      contractIds: makeContractIds(25),
+    });
+
+    (source as any).servers.set(source.activeRpcUrl, mockServer);
+
+    await source.getEvents(undefined);
+
+    const filters = mockServer.getEvents.mock.calls[0][0].filters;
+    expect(filters).toHaveLength(5);
+    for (const filter of filters) {
+      expect(filter.contractIds).toHaveLength(5);
+    }
+  });
+
+  it('throws a clear construction error for 26 contract ids', () => {
+    expect(
+      () =>
+        new RpcEventSource({
+          startLedger: 1000,
+          rpcUrl: 'http://localhost:8000',
+          networkPassphrase: 'Test SDF Network ; September 2015',
+          contractIds: makeContractIds(26),
+        }),
+    ).toThrow(/25/);
   });
 });
 

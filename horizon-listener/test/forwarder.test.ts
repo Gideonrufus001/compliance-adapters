@@ -3,7 +3,13 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { KafkaForwarder, type EventForwarder, type KafkaProducer } from '../src/forwarder';
+import {
+  KafkaForwarder,
+  SqsForwarder,
+  type EventForwarder,
+  type KafkaProducer,
+  type SqsClient,
+} from '../src/forwarder';
 import type { AnyMetricsRegistry } from '../src/metrics';
 import type { RawContractEvent } from '../src/eventSource';
 
@@ -85,5 +91,108 @@ describe('KafkaForwarder (#1005)', () => {
     expect(() => new KafkaForwarder({ topic: 'events', producer: {} as KafkaProducer })).toThrow(
       /producer/,
     );
+  });
+});
+
+describe('SqsForwarder (#1063)', () => {
+  const queueUrl = 'https://sqs.us-east-1.amazonaws.com/123456789012/stellar-events';
+
+  it('implements the EventForwarder interface', () => {
+    const forwarder: EventForwarder = new SqsForwarder({
+      queueUrl,
+      client: { send: jest.fn().mockResolvedValue({}) },
+    });
+    expect(typeof forwarder.send).toBe('function');
+    expect(typeof forwarder.stop).toBe('function');
+  });
+
+  it('sends a single message with the decoded JSON envelope', async () => {
+    const send = jest.fn().mockResolvedValue({});
+    const forwarder = new SqsForwarder({ queueUrl, client: { send } });
+
+    await forwarder.send(event);
+
+    expect(send).toHaveBeenCalledTimes(1);
+    const command = send.mock.calls[0][0];
+    expect(command.input.QueueUrl).toBe(queueUrl);
+    expect(command.input.Entries).toHaveLength(1);
+    expect(JSON.parse(command.input.Entries[0].MessageBody)).toEqual({
+      schemaVersion: 1,
+      event,
+    });
+    expect(command.input.Entries[0].MessageAttributes).toMatchObject({
+      'Content-Type': { DataType: 'String', StringValue: 'application/json' },
+      'X-Compliance-Schema-Version': { DataType: 'String', StringValue: '1' },
+      'Idempotency-Key': { DataType: 'String', StringValue: event.id },
+    });
+  });
+
+  it('batches up to 10 messages', async () => {
+    const send = jest.fn().mockResolvedValue({});
+    const forwarder = new SqsForwarder({ queueUrl, client: { send } });
+
+    const events: RawContractEvent[] = Array.from({ length: 11 }, (_, i) => ({
+      ...event,
+      id: `123-${i}`,
+    }));
+    for (const e of events) {
+      await forwarder.send(e);
+    }
+    await forwarder.stop();
+
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[0][0].input.Entries).toHaveLength(10);
+    expect(send.mock.calls[1][0].input.Entries).toHaveLength(1);
+    expect(send.mock.calls[1][0].input.Entries[0].Id).toBe('123-10');
+  });
+
+  it('flushes buffered messages on stop', async () => {
+    const send = jest.fn().mockResolvedValue({});
+    const forwarder = new SqsForwarder({ queueUrl, client: { send } });
+
+    await forwarder.send(event);
+    expect(send).not.toHaveBeenCalled();
+
+    await forwarder.stop();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][0].input.Entries).toHaveLength(1);
+  });
+
+  it('records metrics on success and failure', async () => {
+    const inc = jest.fn();
+    const metrics = {
+      counter: { inc },
+      histogram: { observe: jest.fn() },
+      gauge: { set: jest.fn() },
+      expose: () => '',
+      setLedgerLag: jest.fn(),
+      getLedgerLag: () => 0,
+    } as unknown as AnyMetricsRegistry;
+
+    const ok = new SqsForwarder({
+      queueUrl,
+      client: { send: jest.fn().mockResolvedValue({}) },
+      metrics,
+    });
+    await ok.send(event);
+    await ok.stop();
+    expect(inc).toHaveBeenCalledWith('webhook', 'success');
+
+    inc.mockClear();
+    const failing = new SqsForwarder({
+      queueUrl,
+      client: { send: jest.fn().mockRejectedValue(new Error('sqs down')) },
+      metrics,
+    });
+    await failing.send(event);
+    await expect(failing.stop()).rejects.toThrow('sqs down');
+    expect(inc).toHaveBeenCalledWith('webhook', 'failure');
+  });
+
+  it('validates its options', () => {
+    expect(
+      () => new SqsForwarder({ queueUrl: '', client: { send: jest.fn() } }),
+    ).toThrow(/queueUrl/);
+    expect(() => new SqsForwarder({ queueUrl, client: {} as SqsClient })).toThrow(/client/);
   });
 });
