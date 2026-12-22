@@ -47,6 +47,8 @@ export function createApp(options: ExampleAppOptions = {}): ExampleApp {
   const homeDomains = options.homeDomains ?? [homeDomain];
   const webAuthDomain = options.webAuthDomain ?? homeDomains[0];
   const networkPassphrase = options.networkPassphrase ?? Networks.TESTNET;
+  const jwtSecret = options.jwtSecret ?? 'example-only-change-this-secret';
+  const jwtIssuer = options.jwtIssuer ?? 'sep10-auth-example';
 
   const app = express();
   app.use(express.json());
@@ -99,13 +101,27 @@ export function createApp(options: ExampleAppOptions = {}): ExampleApp {
   // Step 2: the client signs the challenge with its own wallet and sends the signed
   // XDR back as a bearer token on any protected route.
   app.get(
-    '/protected',
+    '/login',
     createSep10Middleware({
       serverAccountId: serverKeypair.publicKey(),
       networkPassphrase,
       homeDomains,
       webAuthDomain,
     }),
+    (req, res) => {
+      res.json({
+        token: signJwt(req.stellarAddress!, {
+          secret: jwtSecret,
+          issuer: jwtIssuer,
+          expiresInSeconds: 900,
+        }),
+      });
+    },
+  );
+
+  app.get(
+    '/protected',
+    createJwtMiddleware({ secret: jwtSecret, issuer: jwtIssuer }),
     (req, res) => {
       res.json({ address: req.stellarAddress });
     },

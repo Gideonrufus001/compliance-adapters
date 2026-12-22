@@ -49,8 +49,13 @@ the comment in `server.ts`) — this is a demo, not a deployment pattern.
 4. Call the protected route with the signed XDR as a bearer token:
 
    ```sh
-   curl -H "Authorization: Bearer <SIGNED_XDR>" http://localhost:3000/protected
+   curl -H "Authorization: Bearer <SIGNED_XDR>" http://localhost:3000/login
    ```
 
-   Returns `{ address }` — the authenticated Stellar account ID — on success,
-   or a `401` with an error reason if the signature or challenge is invalid.
+   Returns `{ token }` on success. Use that token on the protected route:
+
+   ```sh
+   curl -H "Authorization: Bearer <JWT>" http://localhost:3000/protected
+   ```
+
+   Returns `{ address }` — the authenticated Stellar account ID — on success.
