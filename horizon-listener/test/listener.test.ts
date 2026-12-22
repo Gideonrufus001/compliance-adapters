@@ -93,7 +93,7 @@ describe('HorizonListener', () => {
     await startPromise;
 
     expect(getEvents).toHaveBeenCalledTimes(3);
-    expect(onEvent).toHaveBeenCalledWith(successEvent);
+    expect(onEvent).toHaveBeenCalledWith(successEvent, expect.anything());
     expect(logger.warn).toHaveBeenCalledTimes(2);
   });
 
@@ -682,7 +682,9 @@ describe('HorizonListener pollIntervalMs floor', () => {
   it('warns when pollIntervalMs is below the recommended minimum', () => {
     const logger = makeLogger();
     new HorizonListener({ eventSource, onEvent: () => {}, pollIntervalMs: 50, logger });
-    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('below the recommended minimum'));
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining('below the recommended minimum'),
+    );
   });
 
   it('does not warn for the default interval', () => {

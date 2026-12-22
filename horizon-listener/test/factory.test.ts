@@ -77,7 +77,7 @@ describe('createWebhookForwarder', () => {
     await listener.start();
 
     expect(send).toHaveBeenCalledTimes(1);
-    expect(send).toHaveBeenCalledWith(event);
+    expect(send).toHaveBeenCalledWith(event, expect.anything());
   });
 
   it('passes through listenerOptions (e.g. pollIntervalMs) to the underlying HorizonListener', async () => {
@@ -109,9 +109,7 @@ describe('createWebhookForwarder', () => {
 
   describe('webhook parentContext threading (issue #327)', () => {
     it('threads parentContext from WebhookForwarderOptions to HttpWebhookSender', async () => {
-      const getEvents = jest
-        .fn()
-        .mockResolvedValueOnce({ events: [], nextCursor: 'cursor-1' });
+      const getEvents = jest.fn().mockResolvedValueOnce({ events: [], nextCursor: 'cursor-1' });
       const send = jest.fn().mockResolvedValue(undefined);
 
       (RpcEventSource as unknown as jest.Mock).mockImplementation(() => ({ getEvents }));
@@ -140,9 +138,7 @@ describe('createWebhookForwarder', () => {
     });
 
     it('allows parentContext to be omitted', async () => {
-      const getEvents = jest
-        .fn()
-        .mockResolvedValueOnce({ events: [], nextCursor: 'cursor-1' });
+      const getEvents = jest.fn().mockResolvedValueOnce({ events: [], nextCursor: 'cursor-1' });
       const send = jest.fn().mockResolvedValue(undefined);
 
       (RpcEventSource as unknown as jest.Mock).mockImplementation(() => ({ getEvents }));
@@ -166,7 +162,9 @@ describe('createWebhookForwarder', () => {
 
     it('preserves webhook span hierarchy when parentContext is supplied', async () => {
       const event = makeEvent();
-      const getEvents = jest.fn().mockResolvedValueOnce({ events: [event], nextCursor: 'cursor-1' });
+      const getEvents = jest
+        .fn()
+        .mockResolvedValueOnce({ events: [event], nextCursor: 'cursor-1' });
       const send = jest.fn().mockResolvedValue(undefined);
 
       (RpcEventSource as unknown as jest.Mock).mockImplementation(() => ({ getEvents }));
@@ -194,21 +192,19 @@ describe('createWebhookForwarder', () => {
       await listener.start();
 
       expect(send).toHaveBeenCalledTimes(1);
-      expect(send).toHaveBeenCalledWith(event);
+      expect(send).toHaveBeenCalledWith(event, expect.anything());
     });
   });
 
   describe('metrics/tracer threading (issue #326)', () => {
     it('threads metrics option from WebhookForwarderOptions to HttpWebhookSender', async () => {
-      const getEvents = jest
-        .fn()
-        .mockResolvedValueOnce({ events: [], nextCursor: 'cursor-1' });
+      const getEvents = jest.fn().mockResolvedValueOnce({ events: [], nextCursor: 'cursor-1' });
       const send = jest.fn().mockResolvedValue(undefined);
 
       (RpcEventSource as unknown as jest.Mock).mockImplementation(() => ({ getEvents }));
       (HttpWebhookSender as unknown as jest.Mock).mockImplementation(() => ({ send }));
 
-      const mockMetrics = { /* metrics registry mock */ } as any;
+      const mockMetrics = {/* metrics registry mock */} as any;
 
       createWebhookForwarder({
         eventSource: {
@@ -228,15 +224,13 @@ describe('createWebhookForwarder', () => {
     });
 
     it('threads tracer option from WebhookForwarderOptions to HttpWebhookSender', async () => {
-      const getEvents = jest
-        .fn()
-        .mockResolvedValueOnce({ events: [], nextCursor: 'cursor-1' });
+      const getEvents = jest.fn().mockResolvedValueOnce({ events: [], nextCursor: 'cursor-1' });
       const send = jest.fn().mockResolvedValue(undefined);
 
       (RpcEventSource as unknown as jest.Mock).mockImplementation(() => ({ getEvents }));
       (HttpWebhookSender as unknown as jest.Mock).mockImplementation(() => ({ send }));
 
-      const mockTracer = { /* tracer mock */ } as any;
+      const mockTracer = {/* tracer mock */} as any;
 
       createWebhookForwarder({
         eventSource: {
@@ -256,16 +250,14 @@ describe('createWebhookForwarder', () => {
     });
 
     it('threads both metrics and tracer together', async () => {
-      const getEvents = jest
-        .fn()
-        .mockResolvedValueOnce({ events: [], nextCursor: 'cursor-1' });
+      const getEvents = jest.fn().mockResolvedValueOnce({ events: [], nextCursor: 'cursor-1' });
       const send = jest.fn().mockResolvedValue(undefined);
 
       (RpcEventSource as unknown as jest.Mock).mockImplementation(() => ({ getEvents }));
       (HttpWebhookSender as unknown as jest.Mock).mockImplementation(() => ({ send }));
 
-      const mockMetrics = { /* metrics registry mock */ } as any;
-      const mockTracer = { /* tracer mock */ } as any;
+      const mockMetrics = {/* metrics registry mock */} as any;
+      const mockTracer = {/* tracer mock */} as any;
 
       createWebhookForwarder({
         eventSource: {
@@ -294,9 +286,7 @@ describe('createWebhookForwarder', () => {
     });
 
     it('allows metrics and tracer to be omitted', async () => {
-      const getEvents = jest
-        .fn()
-        .mockResolvedValueOnce({ events: [], nextCursor: 'cursor-1' });
+      const getEvents = jest.fn().mockResolvedValueOnce({ events: [], nextCursor: 'cursor-1' });
       const send = jest.fn().mockResolvedValue(undefined);
 
       (RpcEventSource as unknown as jest.Mock).mockImplementation(() => ({ getEvents }));

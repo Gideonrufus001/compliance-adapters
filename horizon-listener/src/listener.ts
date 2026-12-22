@@ -15,7 +15,13 @@ export type { Logger };
 
 export interface HorizonListenerOptions {
   eventSource: EventSource;
-  onEvent: (event: RawContractEvent) => Promise<void> | void;
+  /**
+   * Invoked once per event. The second argument is the tracing context of the
+   * `event_relay` span covering this invocation, so sinks such as
+   * `HttpWebhookSender` can nest their delivery spans under it:
+   * `send(event, context)`. Handlers that ignore it keep working unchanged.
+   */
+  onEvent: (event: RawContractEvent, context?: TracingContext) => Promise<void> | void;
   onEventFailure?: (event: RawContractEvent, error: unknown) => void | Promise<void>;
   /** Retry failed event handlers. `maxRetries` is the maximum number of attempts. */
   eventRetry?: { maxRetries?: number; jitter?: boolean; baseMs?: number; maxMs?: number };
@@ -146,7 +152,10 @@ const defaultSleep = (ms: number, signal?: AbortSignal): Promise<void> =>
  */
 export class HorizonListener {
   private readonly eventSource: EventSource;
-  private readonly onEvent: (event: RawContractEvent) => Promise<void> | void;
+  private readonly onEvent: (
+    event: RawContractEvent,
+    context?: TracingContext,
+  ) => Promise<void> | void;
   private readonly onEventFailure?: (
     event: RawContractEvent,
     error: unknown,
@@ -163,7 +172,7 @@ export class HorizonListener {
   private readonly concurrency: number;
   private readonly orderingKey: 'contract' | 'none';
   private readonly onGap: 'fail' | 'skipToOldest';
-  private handler: (event: RawContractEvent) => Promise<void> | void;
+  private handler: (event: RawContractEvent, context?: TracingContext) => Promise<void> | void;
 
   private cursor: string | undefined;
   private running = false;
@@ -490,6 +499,10 @@ export class HorizonListener {
     relaySpan.setAttribute('event.id', event.id);
     relaySpan.setAttribute('event.contract_id', event.contractId);
     relaySpan.setAttribute('event.ledger', event.ledger);
+    // Hand the relay span's context to the handler so downstream senders nest
+    // their spans (rpc_poll → event_relay → webhook) instead of starting a
+    // fresh root trace per delivery.
+    const handlerContext: TracingContext = { traceId: relaySpan.traceId, spanId: relaySpan.spanId };
 
     this.logger.info('horizon-listener: received contract event', event);
     const maxEventAttempts = this.eventRetry ? Math.max(1, this.eventRetry.maxRetries ?? 3) : 1;
@@ -498,7 +511,7 @@ export class HorizonListener {
 
     for (let eventAttempt = 1; eventAttempt <= maxEventAttempts; eventAttempt += 1) {
       try {
-        await this.handler(event);
+        await this.handler(event, handlerContext);
         eventSucceeded = true;
         break;
       } catch (err) {

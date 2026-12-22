@@ -1,9 +1,4 @@
-import {
-  DefaultTracer,
-  NoopTracer,
-  type SpanData,
-  type TracingOptions,
-} from '../src/tracing';
+import { DefaultTracer, NoopTracer, type SpanData, type TracingOptions } from '../src/tracing';
 import { HorizonListener } from '../src/listener';
 import { HttpWebhookSender } from '../src/webhook';
 import type { EventSource, RawContractEvent } from '../src/eventSource';
@@ -242,7 +237,9 @@ describe('DefaultTracer context propagation', () => {
 
     const spans: SpanData[] = [];
     const tracerWithExporter = new DefaultTracer({
-      exporter: (s) => { spans.push(s); },
+      exporter: (s) => {
+        spans.push(s);
+      },
     });
 
     const span = tracerWithExporter.startSpan('rpc_poll', ctx);
@@ -275,7 +272,9 @@ describe('NoopTracer', () => {
 
   it('extractContext always returns undefined', () => {
     const tracer = new NoopTracer();
-    expect(tracer.extractContext('00-' + 'a'.repeat(32) + '-' + 'b'.repeat(16) + '-01')).toBeUndefined();
+    expect(
+      tracer.extractContext('00-' + 'a'.repeat(32) + '-' + 'b'.repeat(16) + '-01'),
+    ).toBeUndefined();
   });
 
   it('shutdown resolves immediately', async () => {
@@ -289,9 +288,7 @@ describe('NoopTracer', () => {
 describe('HorizonListener tracing integration', () => {
   it('produces a coherent rpc_poll → event_relay span tree', async () => {
     const event = makeEvent({ id: 'evt-traced' });
-    const getEvents = jest
-      .fn()
-      .mockResolvedValueOnce({ events: [event], nextCursor: 'c1' });
+    const getEvents = jest.fn().mockResolvedValueOnce({ events: [event], nextCursor: 'c1' });
 
     const eventSource: EventSource = { getEvents };
     const { tracer, spans } = makeTracer();
@@ -321,11 +318,75 @@ describe('HorizonListener tracing integration', () => {
     expect(relaySpan!.parentSpanId).toBe(pollSpan!.spanId);
   });
 
+  it('passes the event_relay span context to onEvent as its second argument', async () => {
+    const event = makeEvent({ id: 'evt-ctx' });
+    const getEvents = jest.fn().mockResolvedValueOnce({ events: [event], nextCursor: 'c1' });
+
+    const eventSource: EventSource = { getEvents };
+    const { tracer, spans } = makeTracer();
+    const receivedContexts: unknown[] = [];
+
+    const listener = new HorizonListener({
+      eventSource,
+      onEvent: (_e, context) => {
+        receivedContexts.push(context);
+        listener.stop();
+      },
+      sleep: async () => {},
+      tracer,
+    });
+
+    await listener.start();
+    await tracer.shutdown();
+
+    const relaySpan = spans.find((s) => s.name === 'event_relay')!;
+    expect(receivedContexts).toHaveLength(1);
+    expect(receivedContexts[0]).toEqual({
+      traceId: relaySpan.traceId,
+      spanId: relaySpan.spanId,
+    });
+  });
+
+  it('nests the webhook span under the event_relay span when onEvent forwards the context', async () => {
+    const event = makeEvent({ id: 'evt-nested' });
+    const getEvents = jest.fn().mockResolvedValueOnce({ events: [event], nextCursor: 'c1' });
+
+    const eventSource: EventSource = { getEvents };
+    const { tracer, spans } = makeTracer();
+    const fetchImpl = jest.fn().mockResolvedValue({ ok: true, status: 200 });
+    const sender = new HttpWebhookSender({
+      url: 'http://localhost:9999/webhook',
+      fetchImpl,
+      tracer,
+    });
+
+    const listener = new HorizonListener({
+      eventSource,
+      onEvent: async (e, context) => {
+        await sender.send(e, context);
+        listener.stop();
+      },
+      sleep: async () => {},
+      tracer,
+    });
+
+    await listener.start();
+    await tracer.shutdown();
+
+    const pollSpan = spans.find((s) => s.name === 'rpc_poll')!;
+    const relaySpan = spans.find((s) => s.name === 'event_relay')!;
+    const webhookSpan = spans.find((s) => s.name === 'webhook')!;
+
+    expect(webhookSpan).toBeDefined();
+    // Full tree: rpc_poll → event_relay → webhook, one shared traceId.
+    expect(webhookSpan.traceId).toBe(relaySpan.traceId);
+    expect(webhookSpan.parentSpanId).toBe(relaySpan.spanId);
+    expect(relaySpan.parentSpanId).toBe(pollSpan.spanId);
+  });
+
   it('event_relay span carries event.id, contract_id, and ledger attributes', async () => {
     const event = makeEvent({ id: 'evt-attr', contractId: 'CXYZ', ledger: 42 });
-    const getEvents = jest
-      .fn()
-      .mockResolvedValueOnce({ events: [event], nextCursor: 'c1' });
+    const getEvents = jest.fn().mockResolvedValueOnce({ events: [event], nextCursor: 'c1' });
 
     const eventSource: EventSource = { getEvents };
     const { tracer, spans } = makeTracer();
@@ -398,9 +459,7 @@ describe('HorizonListener tracing integration', () => {
 
   it('event_relay span status is error when onEvent throws', async () => {
     const event = makeEvent({ id: 'evt-err' });
-    const getEvents = jest
-      .fn()
-      .mockResolvedValueOnce({ events: [event], nextCursor: 'c1' });
+    const getEvents = jest.fn().mockResolvedValueOnce({ events: [event], nextCursor: 'c1' });
 
     const eventSource: EventSource = { getEvents };
     const { tracer, spans } = makeTracer();
@@ -427,9 +486,7 @@ describe('HorizonListener tracing integration', () => {
   });
 
   it('no tracing (no-op default) works without errors', async () => {
-    const getEvents = jest
-      .fn()
-      .mockResolvedValueOnce({ events: [], nextCursor: 'c1' });
+    const getEvents = jest.fn().mockResolvedValueOnce({ events: [], nextCursor: 'c1' });
 
     const eventSource: EventSource = { getEvents };
     const listener = new HorizonListener({
@@ -549,10 +606,13 @@ describe('DefaultTracer shutdown and cancellation', () => {
     const tracer = new DefaultTracer({
       exporter: (s) =>
         new Promise<void>((res) => {
-          setTimeout(() => {
-            spans.push(s);
-            res();
-          }, delays[i++ % delays.length]);
+          setTimeout(
+            () => {
+              spans.push(s);
+              res();
+            },
+            delays[i++ % delays.length],
+          );
         }),
     });
 

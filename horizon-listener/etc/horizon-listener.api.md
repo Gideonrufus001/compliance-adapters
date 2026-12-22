@@ -123,7 +123,7 @@ export interface HorizonListenerOptions {
     // (undocumented)
     mode?: 'poll' | 'stream';
     // (undocumented)
-    onEvent: (event: RawContractEvent) => Promise<void> | void;
+    onEvent: (event: RawContractEvent, context?: TracingContext) => Promise<void> | void;
     // (undocumented)
     onEventFailure?: (event: RawContractEvent, error: unknown) => void | Promise<void>;
     // (undocumented)
@@ -138,7 +138,7 @@ export interface HorizonListenerOptions {
 // @public (undocumented)
 export class HttpWebhookSender implements WebhookSender {
     constructor(options: HttpWebhookSenderOptions);
-    send(event: RawContractEvent): Promise<void>;
+    send(event: RawContractEvent, context?: TracingContext): Promise<void>;
 }
 
 // @public (undocumented)
@@ -262,7 +262,7 @@ export class WebhookHttpError extends Error {
 // @public (undocumented)
 export interface WebhookSender {
     // (undocumented)
-    send(event: RawContractEvent): Promise<void>;
+    send(event: RawContractEvent, context?: TracingContext): Promise<void>;
 }
 
 // (No @packageDocumentation comment for this package)

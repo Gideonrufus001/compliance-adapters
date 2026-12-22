@@ -38,9 +38,7 @@ describe('HorizonListener.eventRetry', () => {
 
   it('retries onEvent with bounded exponential backoff before calling onEventFailure', async () => {
     const event = makeEvent({ id: 'evt-retry-1' });
-    const getEvents = jest
-      .fn()
-      .mockResolvedValueOnce({ events: [event], nextCursor: 'cursor-1' });
+    const getEvents = jest.fn().mockResolvedValueOnce({ events: [event], nextCursor: 'cursor-1' });
 
     const eventSource: EventSource = { getEvents };
     let attemptCount = 0;
@@ -69,7 +67,7 @@ describe('HorizonListener.eventRetry', () => {
 
     // onEvent should have been called 3 times (initial + 2 retries)
     expect(onEvent).toHaveBeenCalledTimes(3);
-    expect(onEvent).toHaveBeenCalledWith(event);
+    expect(onEvent).toHaveBeenCalledWith(event, expect.anything());
 
     // onEventFailure should NOT be called since the retry succeeded
     expect(onEventFailure).not.toHaveBeenCalled();
@@ -77,9 +75,7 @@ describe('HorizonListener.eventRetry', () => {
 
   it('exhausts eventRetry limit and calls onEventFailure with the last error', async () => {
     const event = makeEvent({ id: 'evt-exhaust-retry' });
-    const getEvents = jest
-      .fn()
-      .mockResolvedValueOnce({ events: [event], nextCursor: 'cursor-1' });
+    const getEvents = jest.fn().mockResolvedValueOnce({ events: [event], nextCursor: 'cursor-1' });
 
     const eventSource: EventSource = { getEvents };
     const permanentError = new Error('permanent failure');
@@ -110,9 +106,7 @@ describe('HorizonListener.eventRetry', () => {
 
   it('uses eventRetry backoff delays matching computeBackoffDelayMs', async () => {
     const event = makeEvent({ id: 'evt-backoff-timing' });
-    const getEvents = jest
-      .fn()
-      .mockResolvedValueOnce({ events: [event], nextCursor: 'cursor-1' });
+    const getEvents = jest.fn().mockResolvedValueOnce({ events: [event], nextCursor: 'cursor-1' });
 
     const eventSource: EventSource = { getEvents };
     const onEvent = jest
@@ -183,8 +177,8 @@ describe('HorizonListener.eventRetry', () => {
     await listener.start();
 
     // Both events should be processed
-    expect(onEvent).toHaveBeenCalledWith(eventA);
-    expect(onEvent).toHaveBeenCalledWith(eventB);
+    expect(onEvent).toHaveBeenCalledWith(eventA, expect.anything());
+    expect(onEvent).toHaveBeenCalledWith(eventB, expect.anything());
 
     // Only eventA should have triggered onEventFailure
     expect(onEventFailure).toHaveBeenCalledTimes(1);
@@ -193,9 +187,7 @@ describe('HorizonListener.eventRetry', () => {
 
   it('does not retry if eventRetry is not configured', async () => {
     const event = makeEvent({ id: 'evt-no-config' });
-    const getEvents = jest
-      .fn()
-      .mockResolvedValueOnce({ events: [event], nextCursor: 'cursor-1' });
+    const getEvents = jest.fn().mockResolvedValueOnce({ events: [event], nextCursor: 'cursor-1' });
 
     const eventSource: EventSource = { getEvents };
     const onEvent = jest.fn().mockRejectedValue(new Error('fail'));
@@ -224,9 +216,7 @@ describe('HorizonListener.eventRetry', () => {
 
   it('respects maxRetries: 0 (no retries, immediate failure)', async () => {
     const event = makeEvent({ id: 'evt-max-retries-zero' });
-    const getEvents = jest
-      .fn()
-      .mockResolvedValueOnce({ events: [event], nextCursor: 'cursor-1' });
+    const getEvents = jest.fn().mockResolvedValueOnce({ events: [event], nextCursor: 'cursor-1' });
 
     const eventSource: EventSource = { getEvents };
     const onEvent = jest.fn().mockRejectedValue(new Error('always fails'));
@@ -253,9 +243,7 @@ describe('HorizonListener.eventRetry', () => {
 
   it('emits warning logs for each retry attempt', async () => {
     const event = makeEvent({ id: 'evt-retry-logging' });
-    const getEvents = jest
-      .fn()
-      .mockResolvedValueOnce({ events: [event], nextCursor: 'cursor-1' });
+    const getEvents = jest.fn().mockResolvedValueOnce({ events: [event], nextCursor: 'cursor-1' });
 
     const eventSource: EventSource = { getEvents };
     let attemptCount = 0;

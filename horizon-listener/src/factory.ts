@@ -45,9 +45,7 @@ export interface WebhookForwarderOptions {
  * await listener.start();
  * ```
  */
-export function createWebhookForwarder(
-  options: WebhookForwarderOptions,
-): HorizonListener {
+export function createWebhookForwarder(options: WebhookForwarderOptions): HorizonListener {
   return createForwarder({
     eventSource: options.eventSource,
     forwarder: new HttpWebhookSender(options.webhook),
@@ -68,8 +66,8 @@ export function createForwarder(options: ForwarderOptions): HorizonListener {
   return new HorizonListener({
     ...options.listenerOptions,
     eventSource,
-    onEvent: async (event) => {
-      await options.forwarder.send(event);
+    onEvent: async (event, context) => {
+      await options.forwarder.send(event, context);
     },
   });
 }
