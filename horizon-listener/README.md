@@ -440,7 +440,12 @@ app.listen(4000);
 
 If `signingSecret` is omitted, `HttpWebhookSender` sends requests without
 `X-Timestamp` or `X-Signature` headers, exactly as before this feature was
-added.
+added. An empty (or whitespace-only) `signingSecret` — including an empty entry
+in a rotation array — throws at construction: it almost always means
+`WEBHOOK_SIGNING_SECRET` was never set, and silently sending unsigned requests
+would only surface once receivers start enforcing signatures.
+`verifyWebhookSignature` likewise rejects empty secrets instead of accepting
+signatures computed with the empty key.
 
 ### Secret rotation runbook
 

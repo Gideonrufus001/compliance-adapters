@@ -2,7 +2,7 @@ import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import Ajv from 'ajv';
-import { HttpWebhookSender } from '../src/webhook';
+import { HttpWebhookSender, verifyWebhookSignature } from '../src/webhook';
 import { NoopMetricsRegistry } from '../src/metrics';
 import { NoopTracer } from '../src/tracing';
 import type { RawContractEvent } from '../src/eventSource';
@@ -153,6 +153,55 @@ describe('HttpWebhookSender', () => {
     } finally {
       jest.spyOn(Date, 'now').mockRestore();
     }
+  });
+
+  describe('signing secret validation (issue #1250)', () => {
+    const cases: Array<[string, unknown]> = [
+      ['empty string', ''],
+      ['whitespace-only string', '   '],
+      ['array with only an empty string', ['']],
+      ['array mixing a real secret with an empty one', ['real-secret', '']],
+    ];
+
+    it.each(cases)('throws at construction when signingSecret is %s', (_label, secret) => {
+      const fetchImpl = jest.fn();
+      expect(() => {
+        new HttpWebhookSender({
+          url: 'http://localhost:9999/webhook',
+          signingSecret: secret as string | string[],
+          fetchImpl,
+        });
+      }).toThrow(/non-empty string/);
+    });
+
+    it('still constructs unsigned senders when signingSecret is omitted', () => {
+      const fetchImpl = jest.fn().mockResolvedValue({ ok: true, status: 200 });
+      expect(
+        () => new HttpWebhookSender({ url: 'http://localhost:9999/webhook', fetchImpl }),
+      ).not.toThrow();
+    });
+
+    it('verifyWebhookSignature rejects an empty secret even with a matching signature', () => {
+      const rawBody = JSON.stringify({ event: makeEvent() });
+      const timestamp = Math.floor(Date.now() / 1000).toString();
+      const signature = `sha256=${createHmac('sha256', '')
+        .update(`${timestamp}.${rawBody}`)
+        .digest('hex')}`;
+
+      expect(verifyWebhookSignature(rawBody, timestamp, signature, '')).toBe(false);
+      expect(verifyWebhookSignature(rawBody, timestamp, signature, [''])).toBe(false);
+      expect(verifyWebhookSignature(rawBody, timestamp, signature, [])).toBe(false);
+    });
+
+    it('verifyWebhookSignature still accepts a real secret with a matching signature', () => {
+      const rawBody = JSON.stringify({ event: makeEvent() });
+      const timestamp = Math.floor(Date.now() / 1000).toString();
+      const signature = `sha256=${createHmac('sha256', 'real-secret')
+        .update(`${timestamp}.${rawBody}`)
+        .digest('hex')}`;
+
+      expect(verifyWebhookSignature(rawBody, timestamp, signature, 'real-secret')).toBe(true);
+    });
   });
 
   it('omits X-Timestamp when no signing secret is configured', async () => {
