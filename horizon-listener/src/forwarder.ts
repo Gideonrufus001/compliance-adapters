@@ -5,6 +5,7 @@
 
 import type { RawContractEvent } from './eventSource';
 import { type AnyMetricsRegistry, NoopMetricsRegistry } from './metrics';
+import type { TracingContext } from './tracing';
 
 /** Matches MESSAGE_SCHEMA_VERSION; kept local so a bus sink has no HTTP dependency. */
 const MESSAGE_SCHEMA_VERSION = 1;
@@ -13,9 +14,13 @@ const MESSAGE_SCHEMA_VERSION = 1;
  * A sink for decoded contract events. `WebhookSender` already satisfies this
  * interface, so the listener can forward to webhooks, a message bus, or any
  * custom destination without changing `HorizonListener`.
+ *
+ * `send` optionally receives the relay tracing context from the listener's
+ * `onEvent` handler so HTTP sinks can nest their delivery spans under the
+ * `event_relay` span; sinks that don't trace simply ignore it.
  */
 export interface EventForwarder {
-  send(event: RawContractEvent): Promise<void>;
+  send(event: RawContractEvent, context?: TracingContext): Promise<void>;
   /** Flush buffered events / release resources. Optional for simple sinks. */
   stop?(): Promise<void>;
 }
@@ -72,7 +77,10 @@ export class KafkaForwarder implements EventForwarder {
     this.metrics = options.metrics ?? new NoopMetricsRegistry();
   }
 
-  async send(event: RawContractEvent): Promise<void> {
+  async send(event: RawContractEvent, _context?: TracingContext): Promise<void> {
+    // `_context` (the relay tracing context) is accepted for interface
+    // compatibility with HTTP sinks; Kafka messages carry no spans of their
+    // own, so it is intentionally unused here.
     const start = Date.now();
     try {
       await this.producer.send({

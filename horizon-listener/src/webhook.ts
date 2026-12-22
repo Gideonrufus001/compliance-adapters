@@ -49,7 +49,13 @@ export interface WebhookBatchPayload {
 export type WebhookPayload = WebhookEventPayload | WebhookBatchPayload;
 
 export interface WebhookSender {
-  send(event: RawContractEvent): Promise<void>;
+  /**
+   * Sends one event. `context` is the tracing context of the caller's span
+   * (e.g. the listener's `event_relay` span); when provided, the delivery span
+   * is nested under it instead of starting a new root trace. It takes
+   * precedence over the constructor's `parentContext` option.
+   */
+  send(event: RawContractEvent, context?: TracingContext): Promise<void>;
 }
 
 /**
@@ -118,11 +124,16 @@ export interface HttpWebhookSenderOptions {
    * Optional tracer for OpenTelemetry-compatible distributed tracing.
    * When omitted, a no-op tracer is used — zero overhead and no exports.
    *
-   * Pass a parent `TracingContext` alongside the tracer to nest webhook spans
-   * inside an existing trace tree (e.g. a parent `event_relay` span).
+   * Pass a `TracingContext` to `send(event, context)` (or a `parentContext`
+   * below) to nest webhook spans inside an existing trace tree (e.g. a parent
+   * `event_relay` span). A per-call context wins over this option.
    */
   tracer?: AnyTracer;
-  /** Parent context for outbound webhook spans. */
+  /**
+   * Parent context for outbound webhook spans. Prefer passing the relay
+   * context to `send(event, context)` when the sender is driven by
+   * `HorizonListener`'s `onEvent` handler.
+   */
   parentContext?: TracingContext;
   /**
    * Opt-in batching. When greater than 1, events are buffered and POSTed as
@@ -210,6 +221,8 @@ export function verifyWebhookSignature(
 
 interface PendingDelivery {
   event: RawContractEvent;
+  /** Relay tracing context to parent the batch's webhook span under. */
+  context?: TracingContext;
   resolve: () => void;
   reject: (err: Error) => void;
 }
@@ -249,6 +262,8 @@ export class HttpWebhookSender implements WebhookSender {
   private readonly metrics: AnyMetricsRegistry;
   private readonly tracer: AnyTracer;
   private readonly parentContext: TracingContext | undefined;
+  /** Relay context for the delivery currently being sent; set by send/sendBatch/flush. */
+  private relayContext: TracingContext | undefined;
   private readonly batchSize: number;
   private readonly batchMaxWaitMs: number;
   private readonly propagateTraceContext: boolean;
@@ -322,13 +337,14 @@ export class HttpWebhookSender implements WebhookSender {
    * await sender.send({ id: 'evt-1', ledger: 123, contractId: 'C...', topics: [], value: '' });
    * ```
    */
-  async send(event: RawContractEvent): Promise<void> {
+  async send(event: RawContractEvent, context?: TracingContext): Promise<void> {
+    this.relayContext = context;
     if (this.batchSize <= 1) {
       const payload: WebhookEventPayload = { schemaVersion: WEBHOOK_SCHEMA_VERSION, event };
       return this.deliver(JSON.stringify(payload), event.id, [event.id]);
     }
     return new Promise<void>((resolve, reject) => {
-      this.buffer.push({ event, resolve, reject });
+      this.buffer.push({ event, context, resolve, reject });
       if (this.buffer.length >= this.batchSize) {
         void this.flush();
       } else if (!this.batchTimer) {
@@ -342,8 +358,9 @@ export class HttpWebhookSender implements WebhookSender {
    * bypassing the batch buffer. The idempotency key is derived from the event
    * ids, so retries of the same batch can be deduplicated by receivers.
    */
-  async sendBatch(events: RawContractEvent[]): Promise<void> {
+  async sendBatch(events: RawContractEvent[], context?: TracingContext): Promise<void> {
     if (events.length === 0) return;
+    this.relayContext = context;
     const ids = events.map((e) => e.id);
     const idempotencyKey = createHmac('sha256', 'batch').update(ids.join(',')).digest('hex');
     const payload: WebhookBatchPayload = { schemaVersion: WEBHOOK_SCHEMA_VERSION, events };
@@ -373,6 +390,9 @@ export class HttpWebhookSender implements WebhookSender {
     const ids = events.map((e) => e.id);
     // Stable across retries of the same batch, so receivers can deduplicate.
     const idempotencyKey = createHmac('sha256', 'batch').update(ids.join(',')).digest('hex');
+    // The batch spans the relay contexts of its buffered events; parent under
+    // the first one so the delivery stays in the relay's trace.
+    this.relayContext = pending[0]?.context;
     try {
       const payload: WebhookBatchPayload = { schemaVersion: WEBHOOK_SCHEMA_VERSION, events };
       await this.deliver(JSON.stringify(payload), idempotencyKey, ids);
@@ -407,10 +427,14 @@ export class HttpWebhookSender implements WebhookSender {
       'X-Compliance-Schema-Version': String(WEBHOOK_SCHEMA_VERSION),
     };
 
+    // A relay context supplied by send()/sendBatch()/flush() wins over the
+    // constructor-level parentContext so listener-driven deliveries nest
+    // under their `event_relay` span.
+    const spanParent = this.relayContext ?? this.parentContext;
     // The span covers the entire logical delivery (including retries), so it
     // is started once here and ended exactly once below on final success or
     // final failure — not per attempt.
-    const span = this.tracer.startSpan('webhook', this.parentContext);
+    const span = this.tracer.startSpan('webhook', spanParent);
     span.setAttribute('webhook.url', this.url);
     // event.id is a stable, low-cardinality correlation identifier — safe to attach
     span.setAttribute('event.id', eventIds.join(','));
@@ -424,9 +448,7 @@ export class HttpWebhookSender implements WebhookSender {
     if (traceparent) {
       headers['traceparent'] = traceparent;
       // Pass vendor tracestate through unchanged from the parent context
-      const tracestate = this.parentContext
-        ? this.tracer.injectTraceState(this.parentContext)
-        : undefined;
+      const tracestate = spanParent ? this.tracer.injectTraceState(spanParent) : undefined;
       if (tracestate) {
         headers['tracestate'] = tracestate;
       }

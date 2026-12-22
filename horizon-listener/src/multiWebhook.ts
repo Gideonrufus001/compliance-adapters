@@ -5,6 +5,7 @@
 
 import type { DeadLetterQueue } from './deadLetterQueue';
 import type { RawContractEvent } from './eventSource';
+import type { TracingContext } from './tracing';
 import type { WebhookSender } from './webhook';
 
 /**
@@ -122,7 +123,9 @@ export class MultiWebhookSender implements WebhookSender {
     const names = new Set<string>();
     for (const target of options.targets) {
       if (names.has(target.name)) {
-        throw new Error(`horizon-listener: MultiWebhookSender duplicate target name "${target.name}"`);
+        throw new Error(
+          `horizon-listener: MultiWebhookSender duplicate target name "${target.name}"`,
+        );
       }
       names.add(target.name);
     }
@@ -130,7 +133,9 @@ export class MultiWebhookSender implements WebhookSender {
   }
 
   /**
-   * Deliver `event` to every target concurrently.
+   * Deliver `event` to every target concurrently, nesting each target's
+   * delivery span under the supplied relay `context` when the target's sender
+   * supports it.
    *
    * @example
    * ```ts
@@ -142,8 +147,10 @@ export class MultiWebhookSender implements WebhookSender {
    * });
    * ```
    */
-  async send(event: RawContractEvent): Promise<void> {
-    const results = await Promise.allSettled(this.targets.map((target) => target.sender.send(event)));
+  async send(event: RawContractEvent, context?: TracingContext): Promise<void> {
+    const results = await Promise.allSettled(
+      this.targets.map((target) => target.sender.send(event, context)),
+    );
 
     const failures: { target: string; required: boolean; error: Error }[] = [];
     await Promise.all(

@@ -175,8 +175,9 @@ const webhook = new HttpWebhookSender({
 const listener = new HorizonListener({
   eventSource,
   pollIntervalMs: 5000,
-  onEvent: async (event) => {
-    await webhook.send(event);
+  onEvent: async (event, context) => {
+    // Passing the relay context nests the webhook span under event_relay.
+    await webhook.send(event, context);
   },
 });
 
@@ -781,11 +782,23 @@ const sender = new HttpWebhookSender({ url, signingSecret, tracer });
 | ------------- | -------------------------------------- | ------------- |
 | `rpc_poll`    | each `eventSource.getEvents()` call    | root          |
 | `event_relay` | each `onEvent` handler invocation      | `rpc_poll`    |
-| `webhook`     | each `WebhookSender.send()` call       | `parentContext` (e.g. `event_relay`) |
+| `webhook`     | each `WebhookSender.send()` call       | `event_relay` (the context passed to `onEvent`/`send`), or `parentContext` when no per-call context is given |
 
-Pass a `parentContext` (`TracingContext`) to `HttpWebhookSender` to nest webhook
-spans under an existing trace. Outbound webhook requests carry a W3C
-`traceparent` header so downstream services can continue the same trace.
+`HorizonListener` passes the `event_relay` span's tracing context to `onEvent`
+as its second argument, so a webhook sender driven by the listener nests its
+`webhook` span under the relay span:
+
+```ts
+new HorizonListener({
+  eventSource,
+  onEvent: (event, context) => webhookSender.send(event, context),
+  tracer,
+});
+```
+
+`createWebhookForwarder` wires this through automatically. Outbound webhook
+requests carry a W3C `traceparent` header so downstream services can continue
+the same trace.
 
 ### Options
 
