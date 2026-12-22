@@ -689,6 +689,45 @@ describe('HttpWebhookSender', () => {
     });
   });
 
+  describe('credential-safe URL reporting (issue #1249)', () => {
+    it('strips the query string from delivery error messages', async () => {
+      const fetchImpl = jest.fn().mockResolvedValue({ ok: false, status: 500 });
+      const sender = new HttpWebhookSender({
+        url: 'https://x.test/h?token=SECRET',
+        fetchImpl,
+        maxRetries: 0,
+      });
+
+      const error = await sender.send(makeEvent()).catch((e) => e);
+      expect(error.message).toContain('https://x.test/h');
+      expect(error.message).not.toContain('token=SECRET');
+      expect(error.message).not.toContain('SECRET');
+    });
+
+    it('strips userinfo from delivery error messages', async () => {
+      const fetchImpl = jest.fn().mockResolvedValue({ ok: false, status: 503 });
+      const sender = new HttpWebhookSender({
+        url: 'https://user:pass@x.test/hook',
+        fetchImpl,
+        maxRetries: 0,
+      });
+
+      const error = await sender.send(makeEvent()).catch((e) => e);
+      expect(error.message).toContain('https://x.test/hook');
+      expect(error.message).not.toContain('user:pass');
+    });
+
+    it('still fetches the full URL, including credentials', async () => {
+      const fetchImpl = jest.fn().mockResolvedValue({ ok: true, status: 200 });
+      const url = 'https://x.test/h?token=SECRET';
+      const sender = new HttpWebhookSender({ url, fetchImpl });
+
+      await sender.send(makeEvent());
+
+      expect(fetchImpl).toHaveBeenCalledWith(url, expect.anything());
+    });
+  });
+
   describe('constructor validation', () => {
     it('throws when URL is malformed (missing protocol)', () => {
       const fetchImpl = jest.fn();

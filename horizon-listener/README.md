@@ -463,6 +463,15 @@ Every delivery carries `Idempotency-Key: <event.id>`. The value is the same on
 every retry of one event, so receivers can deduplicate on it. Batched
 deliveries use a stable SHA-256-derived key over the batch's event ids.
 
+## Credential-safe error reporting
+
+Webhook providers commonly put the credential in the URL itself, either as a
+query parameter (`https://x.test/h?token=SECRET`) or as userinfo
+(`https://user:pass@x.test/h`). Delivery errors and the `webhook.url` span
+attribute therefore report only the origin and path
+(`https://x.test/h`), so credentials never reach logs, traces or dead-letter
+entries. The full URL is still used for the request itself.
+
 ## Batched deliveries
 
 Batching is opt-in:

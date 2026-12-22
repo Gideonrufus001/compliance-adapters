@@ -222,6 +222,8 @@ export class HttpWebhookSender implements WebhookSender {
   /** Every schema version this sender can emit; each has a JSON Schema under `schemas/`. */
   static readonly SUPPORTED_SCHEMA_VERSIONS: readonly number[] = [WEBHOOK_SCHEMA_VERSION];
 
+  private readonly requestUrl: string;
+  /** Origin + path only; never contains credentials (query/userinfo). */
   private readonly url: string;
   private readonly signingSecrets: string[];
   private readonly fetchImpl: typeof fetch;
@@ -273,6 +275,13 @@ export class HttpWebhookSender implements WebhookSender {
     this.propagateTraceContext = options.propagateTraceContext !== false;
     this.dispatcher = options.dispatcher;
     this.batchMaxWaitMs = options.batchMaxWaitMs ?? 1000;
+    // Reporting surfaces (error messages, span attributes, dead-letter entries)
+    // must never carry credentials, which webhook providers commonly place in
+    // the query string (`?token=...`) or userinfo (`https://user:pass@host/`).
+    // `this.url` therefore holds only the origin + path; the full URL is kept
+    // separately and used solely for the fetch call below.
+    this.requestUrl = options.url;
+    this.url = `${parsedUrl.origin}${parsedUrl.pathname}`;
   }
 
   /**
@@ -424,7 +433,7 @@ export class HttpWebhookSender implements WebhookSender {
             timeoutHandle = setTimeout(() => controller.abort(), this.timeoutMs);
           }
 
-          const response = await this.fetchImpl(this.url, {
+          const response = await this.fetchImpl(this.requestUrl, {
             method: 'POST',
             headers: attemptHeaders,
             body,
