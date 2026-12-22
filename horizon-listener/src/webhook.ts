@@ -89,6 +89,10 @@ export interface HttpWebhookSenderOptions {
    * Pass an array to rotate secrets without downtime: the first entry is the
    * primary, and one comma-separated signature is sent per secret
    * (`sha256=<a>,sha256=<b>`) so receivers on either secret keep verifying.
+   *
+   * An empty string (or an array containing an empty/whitespace-only entry)
+   * is rejected at construction — omit the option entirely to send unsigned
+   * requests on purpose.
    */
   signingSecret?: string | string[];
   fetchImpl?: typeof fetch;
@@ -166,7 +170,9 @@ export const DEFAULT_WEBHOOK_TOLERANCE_SECONDS = 300;
  * The `X-Timestamp` header is also checked for freshness: timestamps older
  * than `toleranceSeconds` (stale/replayed) or further in the future than
  * `toleranceSeconds` (clock skew / forged) are rejected. Pass
- * `toleranceSeconds: 0` to disable the freshness check entirely.
+ * `toleranceSeconds: 0` to disable the freshness check entirely. Empty or
+ * whitespace-only secrets are rejected, since they usually indicate an unset
+ * environment variable rather than a real shared secret.
  */
 export function verifyWebhookSignature(
   rawBody: string | Buffer,
@@ -175,6 +181,13 @@ export function verifyWebhookSignature(
   secrets: string | string[],
   toleranceSeconds: number = DEFAULT_WEBHOOK_TOLERANCE_SECONDS,
 ): boolean {
+  // Reject empty secrets outright: an empty string usually means an unset
+  // environment variable, and "verifying" against it would accept forged
+  // signatures computed with the empty key.
+  const secretList = Array.isArray(secrets) ? secrets : [secrets];
+  if (secretList.length === 0 || secretList.some((secret) => secret.trim() === '')) {
+    return false;
+  }
   if (toleranceSeconds > 0) {
     const ts = Number(timestamp);
     if (!Number.isFinite(ts)) return false;
@@ -183,7 +196,7 @@ export function verifyWebhookSignature(
   }
   const provided = signatureHeader.split(',').map((s) => Buffer.from(s.trim()));
   const material = Buffer.concat([Buffer.from(`${timestamp}.`), Buffer.from(rawBody)]);
-  return (Array.isArray(secrets) ? secrets : [secrets]).some((secret) => {
+  return secretList.some((secret) => {
     const expected = Buffer.from(
       `sha256=${createHmac('sha256', secret).update(material).digest('hex')}`,
     );
@@ -258,9 +271,19 @@ export class HttpWebhookSender implements WebhookSender {
 
     this.url = options.url;
     const secrets = options.signingSecret;
-    this.signingSecrets = (Array.isArray(secrets) ? secrets : secrets ? [secrets] : []).filter(
-      Boolean,
-    );
+    // An empty secret almost always means an unset environment variable.
+    // Treating it as "signing disabled" silently sends unsigned requests that
+    // receivers reject only once they start enforcing signatures, so fail fast
+    // at construction instead. Omit `signingSecret` entirely to deliberately
+    // send unsigned requests.
+    const secretList = secrets == null ? [] : Array.isArray(secrets) ? secrets : [secrets];
+    if (secretList.some((secret) => secret.trim() === '')) {
+      throw new Error(
+        'horizon-listener: HttpWebhookSender signingSecret must be a non-empty string when set; ' +
+          'omit the option entirely to send unsigned requests',
+      );
+    }
+    this.signingSecrets = secretList;
     // Node 20+ ships a global fetch; fetchImpl is injectable so tests never
     // make a real network call.
     this.fetchImpl = options.fetchImpl ?? fetch;
