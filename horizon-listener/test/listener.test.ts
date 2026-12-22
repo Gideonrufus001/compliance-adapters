@@ -674,6 +674,295 @@ describe('HorizonListener', () => {
     // Should resolve immediately without waiting the full poll interval
     await expect(startPromise).resolves.toBeUndefined();
   });
+
+  describe('double start guard', () => {
+    it('runs only one polling loop when start() is called twice', async () => {
+      const getEvents = jest.fn().mockResolvedValue({ events: [], nextCursor: 'c1' });
+      const eventSource: EventSource = { getEvents };
+
+      const listener = new HorizonListener({
+        eventSource,
+        onEvent: jest.fn(),
+        pollIntervalMs: 100,
+      });
+
+      const first = listener.start();
+      const second = listener.start();
+
+      // Advance 350ms: a single loop polls at 0, 100, 200, 300 => 4 polls.
+      await jest.advanceTimersByTimeAsync(350);
+
+      listener.stop();
+      await Promise.all([first, second]);
+
+      expect(getEvents).toHaveBeenCalledTimes(4);
+    });
+
+    it('start() after stop() waits for the previous loop to finish', async () => {
+      let releaseFirstPoll!: () => void;
+      const firstPollGate = new Promise<void>((resolve) => {
+        releaseFirstPoll = resolve;
+      });
+
+      const getEvents = jest
+        .fn()
+        .mockImplementationOnce(async () => {
+          await firstPollGate;
+          return { events: [], nextCursor: 'c1' };
+        })
+        .mockResolvedValue({ events: [], nextCursor: 'c2' });
+
+      const eventSource: EventSource = { getEvents };
+      const listener = new HorizonListener({
+        eventSource,
+        onEvent: jest.fn(),
+        pollIntervalMs: 1000,
+        sleep: async () => {},
+      });
+
+      const firstStart = listener.start();
+      await jest.advanceTimersByTimeAsync(0);
+
+      listener.stop();
+
+      let secondResolved = false;
+      const secondStart = listener.start().then(() => {
+        secondResolved = true;
+      });
+
+      // The second start must not run its loop while the first is still in flight.
+      await jest.advanceTimersByTimeAsync(0);
+      expect(secondResolved).toBe(false);
+
+      releaseFirstPoll();
+      await firstStart;
+      await secondStart;
+
+      expect(secondResolved).toBe(true);
+      listener.stop();
+    });
+  });
+
+  describe('cursorStore', () => {
+    it('loads the initial cursor and saves after each processed page', async () => {
+      const eventA = makeEvent({ id: 'evt-1' });
+      const eventB = makeEvent({ id: 'evt-2' });
+
+      const getEvents = jest
+        .fn()
+        .mockResolvedValueOnce({ events: [eventA], nextCursor: 'cursor-1' })
+        .mockResolvedValueOnce({ events: [eventB], nextCursor: 'cursor-2' });
+
+      const saved: string[] = [];
+      const cursorStore = {
+        load: jest.fn(async () => 'cursor-0'),
+        save: jest.fn(async (cursor: string) => {
+          saved.push(cursor);
+        }),
+      };
+
+      const listener = new HorizonListener({
+        eventSource: { getEvents },
+        onEvent: (event) => {
+          if (event.id === 'evt-2') listener.stop();
+        },
+        cursorStore,
+        sleep: async () => {},
+      });
+
+      await listener.start();
+
+      expect(cursorStore.load).toHaveBeenCalledTimes(1);
+      expect(getEvents).toHaveBeenNthCalledWith(1, 'cursor-0');
+      expect(getEvents).toHaveBeenNthCalledWith(2, 'cursor-1');
+      expect(saved).toEqual(['cursor-1', 'cursor-2']);
+    });
+
+    it('resumes from the persisted cursor after a restart', async () => {
+      const persisted: { cursor?: string } = {};
+
+      const makeStore = () => ({
+        load: jest.fn(async () => persisted.cursor),
+        save: jest.fn(async (cursor: string) => {
+          persisted.cursor = cursor;
+        }),
+      });
+
+      const firstGetEvents = jest
+        .fn()
+        .mockResolvedValueOnce({ events: [makeEvent({ id: 'evt-1' })], nextCursor: 'cursor-1' });
+
+      const firstListener = new HorizonListener({
+        eventSource: { getEvents: firstGetEvents },
+        onEvent: () => {
+          firstListener.stop();
+        },
+        cursorStore: makeStore(),
+        sleep: async () => {},
+      });
+
+      await firstListener.start();
+      expect(persisted.cursor).toBe('cursor-1');
+
+      const secondGetEvents = jest
+        .fn()
+        .mockResolvedValueOnce({ events: [makeEvent({ id: 'evt-2' })], nextCursor: 'cursor-2' });
+
+      const secondListener = new HorizonListener({
+        eventSource: { getEvents: secondGetEvents },
+        onEvent: () => {
+          secondListener.stop();
+        },
+        cursorStore: makeStore(),
+        sleep: async () => {},
+      });
+
+      await secondListener.start();
+
+      expect(secondGetEvents).toHaveBeenNthCalledWith(1, 'cursor-1');
+      expect(persisted.cursor).toBe('cursor-2');
+    });
+  });
+
+  describe('onEventFailure handler errors', () => {
+    it('retries with backoff and keeps the cursor when onEventFailure throws', async () => {
+      const eventA = makeEvent({ id: 'evt-1' });
+      const eventError = new Error('event failed');
+      const failureError = new Error('dead-letter disk full');
+
+      const getEvents = jest
+        .fn()
+        .mockResolvedValueOnce({ events: [eventA], nextCursor: 'cursor-1' })
+        .mockResolvedValueOnce({ events: [], nextCursor: 'cursor-1' });
+
+      const onEvent = jest
+        .fn()
+        .mockImplementationOnce(() => {
+          throw eventError;
+        })
+        .mockImplementation(() => {});
+
+      const onEventFailure = jest
+        .fn()
+        .mockImplementationOnce(() => {
+          throw failureError;
+        })
+        .mockImplementation(() => {});
+
+      const logger = makeLogger();
+      const sleepCalls: number[] = [];
+
+      const listener = new HorizonListener({
+        eventSource: { getEvents },
+        onEvent,
+        onEventFailure,
+        logger,
+        backoffOptions: { jitter: false, baseMs: 100, maxMs: 10000 },
+        sleep: async (ms: number) => {
+          sleepCalls.push(ms);
+          if (sleepCalls.length > 0 && onEvent.mock.calls.length >= 2) {
+            listener.stop();
+          }
+        },
+      });
+
+      const startPromise = listener.start();
+
+      const delay = computeBackoffDelayMs(0, { jitter: false, baseMs: 100, maxMs: 10000 });
+      await jest.advanceTimersByTimeAsync(delay);
+      await startPromise;
+
+      // The cursor was never advanced past the failed page.
+      expect(getEvents).toHaveBeenNthCalledWith(1, undefined);
+      expect(getEvents).toHaveBeenNthCalledWith(2, undefined);
+      expect(sleepCalls).toEqual([delay]);
+      expect(onEventFailure).toHaveBeenCalledTimes(2);
+      expect(logger.error).toHaveBeenCalledWith(
+        'horizon-listener: onEventFailure handler threw',
+        failureError,
+      );
+    });
+
+    it('continues and advances the cursor when continueOnFailureHandlerError is set', async () => {
+      const eventA = makeEvent({ id: 'evt-1' });
+      const eventError = new Error('event failed');
+      const failureError = new Error('dead-letter disk full');
+
+      const getEvents = jest
+        .fn()
+        .mockResolvedValueOnce({ events: [eventA], nextCursor: 'cursor-1' });
+
+      const onEvent = jest.fn().mockImplementationOnce(() => {
+        throw eventError;
+      });
+      const onEventFailure = jest.fn().mockImplementationOnce(() => {
+        throw failureError;
+      });
+
+      const logger = makeLogger();
+      const sleepCalls: number[] = [];
+
+      const listener = new HorizonListener({
+        eventSource: { getEvents },
+        onEvent,
+        onEventFailure,
+        logger,
+        continueOnFailureHandlerError: true,
+        sleep: async (ms: number) => {
+          sleepCalls.push(ms);
+          listener.stop();
+        },
+      });
+
+      await listener.start();
+
+      expect(onEventFailure).toHaveBeenCalledWith(eventA, eventError);
+      expect(sleepCalls).toEqual([]);
+      expect(getEvents).toHaveBeenCalledTimes(1);
+    });
+
+    it('counts failure-handler errors in the metrics', async () => {
+      const eventA = makeEvent({ id: 'evt-1' });
+      const eventError = new Error('event failed');
+      const failureError = new Error('dead-letter disk full');
+
+      const getEvents = jest
+        .fn()
+        .mockResolvedValueOnce({ events: [eventA], nextCursor: 'cursor-1' });
+
+      const onEvent = jest.fn().mockImplementationOnce(() => {
+        throw eventError;
+      });
+      const onEventFailure = jest.fn().mockImplementationOnce(() => {
+        throw failureError;
+      });
+
+      const metrics = {
+        eventsProcessed: 0,
+        eventsFailed: 0,
+        failureHandlerErrors: 0,
+        polls: 0,
+        pollErrors: 0,
+      };
+
+      const listener = new HorizonListener({
+        eventSource: { getEvents },
+        onEvent,
+        onEventFailure,
+        logger: makeLogger(),
+        continueOnFailureHandlerError: true,
+        metrics,
+        sleep: async () => {
+          listener.stop();
+        },
+      });
+
+      await listener.start();
+
+      expect(metrics.eventsFailed).toBe(1);
+      expect(metrics.failureHandlerErrors).toBe(1);
+    });
+  });
 });
 
 describe('HorizonListener pollIntervalMs floor', () => {

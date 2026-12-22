@@ -71,11 +71,34 @@ export class MetricsRegistry extends GenericMetricsRegistry<Phase> {
   private readonly gaugePrefix: string;
   private ledgerLag = 0;
   private dlqSize = 0;
+  private failureHandlerErrors = 0;
 
   constructor(options: MetricsRegistryOptions = {}) {
     const prefix = options.prefix ?? 'horizon_listener';
     super({ ...options, prefix, phases: PHASES });
     this.gaugePrefix = prefix;
+  }
+
+  /**
+   * Increments the `<prefix>_failure_handler_errors_total` counter.
+   *
+   * Recorded when `onEvent` fails and the `onEventFailure` handler throws as
+   * well, so the event was neither delivered nor dead-lettered.
+   *
+   * @example
+   * ```ts
+   * const metrics = new MetricsRegistry();
+   * metrics.incFailureHandlerErrors();
+   * metrics.getFailureHandlerErrors(); // 1
+   * ```
+   */
+  incFailureHandlerErrors(): void {
+    this.failureHandlerErrors += 1;
+  }
+
+  /** Returns the number of failure-handler errors recorded so far. */
+  getFailureHandlerErrors(): number {
+    return this.failureHandlerErrors;
   }
 
   /**
@@ -131,6 +154,7 @@ export class MetricsRegistry extends GenericMetricsRegistry<Phase> {
     const legacyName = `${this.gaugePrefix}_ledger_lag`;
     const name = LISTENER_LAG_LEDGERS_METRIC;
     const dlqName = `${this.gaugePrefix}_dlq_size`;
+    const failureHandlerErrorsName = `${this.gaugePrefix}_failure_handler_errors_total`;
     return (
       super.expose() +
       `# HELP ${name} Number of ledgers the listener is behind the chain head\n` +
@@ -138,7 +162,9 @@ export class MetricsRegistry extends GenericMetricsRegistry<Phase> {
       `# HELP ${legacyName} Deprecated alias of ${name}\n` +
       `# TYPE ${legacyName} gauge\n${legacyName} ${this.ledgerLag}\n` +
       `# HELP ${dlqName} Current number of dead-lettered events\n` +
-      `# TYPE ${dlqName} gauge\n${dlqName} ${this.dlqSize}\n`
+      `# TYPE ${dlqName} gauge\n${dlqName} ${this.dlqSize}\n` +
+      `# HELP ${failureHandlerErrorsName} Number of events whose failure handler threw\n` +
+      `# TYPE ${failureHandlerErrorsName} counter\n${failureHandlerErrorsName} ${this.failureHandlerErrors}\n`
     );
   }
 }
@@ -182,6 +208,12 @@ export class NoopMetricsRegistry extends GenericNoopMetricsRegistry<Phase> {
   setDlqSize(_size: number): void {}
 
   getDlqSize(): number {
+    return 0;
+  }
+
+  incFailureHandlerErrors(): void {}
+
+  getFailureHandlerErrors(): number {
     return 0;
   }
 }

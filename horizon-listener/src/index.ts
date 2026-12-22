@@ -199,3 +199,21 @@ export {
   type RedisLeaderElectorOptions,
   type LeaderLockClient,
 } from './leaderElection';
+/**
+ * @example
+ * ```ts
+ * import { FileCursorStore } from '@compliance-adapters/horizon-listener';
+ *
+ * const cursorStore = new FileCursorStore({ path: './cursor.json' });
+ * const listener = new HorizonListener({
+ *   rpcUrl: 'https://soroban-testnet.stellar.org',
+ *   contractIds: ['CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM'],
+ *   cursorStore,
+ * });
+ * ```
+ */
+export {
+  FileCursorStore,
+  type CursorStore,
+  type FileCursorStoreOptions,
+} from './cursorStore';

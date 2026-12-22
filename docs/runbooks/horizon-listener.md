@@ -33,21 +33,26 @@ signing secrets or webhook response bodies containing credentials.
 
 ## 2. Cursor persistence and upgrades without missing events
 
-- The cursor is held **in memory only**. Persist `getStatus().cursor` (or the
-  last processed event id) to durable storage — file, database key, or
-  ConfigMap — after each successful batch. `FileDeadLetterQueue` covers failed
+- Pass a `cursorStore` (`{ load(): Promise<string | undefined>, save(cursor: string): Promise<void> }`)
+  to the listener. The listener calls `load()` once at startup (falling back to
+  `startLedger` when it returns nothing) and `save(cursor)` after **each
+  processed page**. A file-based implementation ships with the package; mount
+  its file on a persistent volume (or point it at a database key / ConfigMap
+  writer) so the cursor survives restarts. `FileDeadLetterQueue` covers failed
   deliveries, not cursor state.
-- On startup, use the persisted cursor. Only fall back to `startLedger` when no
-  cursor exists. RPC nodes retain roughly 17,280 ledgers (~24 h); if the
-  persisted cursor is older than the retention window, `CursorOutOfRangeError`
-  is returned and a fresh `startLedger` within the window is required — accept
-  that events older than retention are unrecoverable from this RPC.
+- Delivery is **at-least-once**: the cursor is saved after a page is processed,
+  so a crash between processing and `save()` replays that page on restart.
+  `onEvent` must therefore be idempotent; `Idempotency-Key` is stable per event
+  (and per batch), so receivers can deduplicate replays from the DLQ.
+- If the persisted cursor is older than the RPC retention window (~17,280
+  ledgers / ~24 h), `CursorOutOfRangeError` is returned and a fresh
+  `startLedger` within the window is required — accept that events older than
+  retention are unrecoverable from this RPC.
 - Deploy upgrades with a **single active consumer**: stop (SIGTERM) old
-  instance, wait for it to flush its batch and exit, persist the cursor, then
-  start the new instance with that cursor. Rolling deployments with two active
-  consumers duplicate events unless the sink is idempotent.
-- `onEvent` must be idempotent. `Idempotency-Key` is stable per event (and per
-  batch), so receivers can deduplicate replays from the DLQ.
+  instance, wait for it to flush its batch and exit (the cursor is saved after
+  the last page), then start the new instance with the same `cursorStore`.
+  Rolling deployments with two active consumers duplicate events unless the
+  sink is idempotent.
 - Before an upgrade, record the current cursor and `latestLedger`; after the
   restart, confirm polling resumes (`logger_lag` drops, new events arrive).
 
@@ -61,6 +66,7 @@ Expose `MetricsRegistry.expose()` on a `/metrics` endpoint and scrape every
 | `horizon_listener_ledger_lag` | > 10 ledgers for 5 min | > 50 ledgers for 5 min | Listener is behind the chain head. |
 | `increase(horizon_listener_requests_total{phase="rpc_poll",outcome="failure"}[5m])` | > 3 | > 10 | RPC errors / throttling. |
 | `rate(horizon_listener_requests_total{phase="event_relay",outcome="failure"}[5m])` | > 0.01/s | > 0.1/s | Sink rejecting events; check DLQ. |
+| `increase(horizon_listener_requests_total{phase="event_relay",outcome="failure_handler_error"}[5m])` | > 0 | > 3 | `onEventFailure` threw; cursor is held and the page is retried. |
 | `rate(horizon_listener_requests_total{phase="webhook",outcome="failure"}[5m])` | > 0.01/s | > 0.1/s | Webhook delivery failing. |
 | `horizon_listener_duration_ms_bucket{phase="webhook",le="1000"}` ratio | < 95% | < 80% | Sink latency regression. |
 | Process uptime / heartbeat log (`debug` cursor advancement) | no poll in 2 min | no poll in 10 min | Loop stalled or process dead. |
@@ -75,6 +81,14 @@ spikes with RPC failover counters and webhook errors before restarting.
    DNS; if persistent, rotate to a healthy URL via `rpcUrls` failover or update
    `--rpc-url`. No cursor change is needed — the last successful cursor is
    reused. Alert if failures exceed `maxRetries` (default 10).
+
+   **RPC node accepts the connection but never answers.** `RpcEventSource`
+   applies a default request timeout of ~30 s (`timeoutMs`), so a hung
+   `getEvents` call fails with a timeout error instead of stalling the loop.
+   `listener.stop()` also races the pending call against the stop signal, so
+   SIGTERM interrupts an in-flight request immediately. To disable the timeout
+   (not recommended in production), set `timeoutMs: 0`; the stop signal still
+   interrupts pending calls.
 
 2. **RPC rate limiting (HTTP 429).** Increase `pollIntervalMs` or request a
    higher provider quota; enable `mode: 'stream'` only if quiet periods dominate.
@@ -102,16 +116,26 @@ spikes with RPC failover counters and webhook errors before restarting.
    failing payload, fix the handler or schema mismatch, redeploy, then replay
    the DLQ. Alert on `event_relay` failure rate.
 
+   **`onEventFailure` also throws (e.g. dead-letter disk full).** The event is
+   neither delivered nor stored, so the listener **does not advance the
+   cursor**: it keeps the current page and retries with backoff until the
+   failure handler succeeds. Free disk space / fix the DLQ, then confirm the
+   `failure_handler_error` counter stops increasing and the cursor advances.
+   If you prefer to skip such events and keep moving, set the listener's
+   continue-on-failure-handler option; those events are then lost and counted
+   in the same metric.
+
 7. **Listener lag grows with no errors.** Usually a slow sink or too-small
    batch/poll budget. Check webhook duration histograms and `ledger_lag`;
    enable batching or add concurrency with `orderingKey: 'contract'` (same
    contract stays ordered). Scale RPC quota before reducing poll interval.
 
-8. **Process killed / OOM (no graceful shutdown).** In-memory cursor is lost.
-   Restart with the last persisted cursor (or a retained `startLedger`); replay
-   the DLQ for unacknowledged deliveries. Add a restart policy, memory limits
-   with headroom, and persist the cursor after every batch to shrink the replay
-   window.
+8. **Process killed / OOM (no graceful shutdown).** Without a `cursorStore`
+   the in-memory cursor is lost. Configure a `cursorStore` so the listener
+   restarts from the last saved cursor (or a retained `startLedger`); replay
+   the DLQ for unacknowledged deliveries. Add a restart policy and memory
+   limits with headroom. Because the cursor is saved after every processed
+   page, the replay window is at most one page.
 
 9. **Duplicate deliveries after restart or rolling deploy.** Caused by a stale
    persisted cursor or two active consumers. Verify only one replica is active,
@@ -125,4 +149,5 @@ spikes with RPC failover counters and webhook errors before restarting.
 - A fresh event appears in the sink within one poll interval.
 - Poll and webhook failure counters stop increasing.
 - DLQ depth is stable or decreasing after replay.
-- Cursor checkpoint is updated and backed up before the next deploy.
+- Cursor checkpoint (`cursorStore` file or key) is updated and backed up before
+  the next deploy.

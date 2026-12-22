@@ -128,7 +128,8 @@ listener.start().catch((err) => {
 
 `listenerOptions` accepts every `HorizonListenerOptions` field except
 `eventSource` and `onEvent` (e.g. `mode`, `maxRetries`, `logger`,
-`onEventFailure`, `metrics`, `tracer`).
+`onEventFailure`, `cursorStore`, `continueOnFailureHandlerError`, `metrics`,
+`tracer`).
 
 ## Tailing decoded events from the CLI
 
@@ -240,6 +241,52 @@ const eventSource = new RpcEventSource({ rpcUrl, networkPassphrase, contractIds,
 ```
 
 Non-string topic segments are JSON-encoded so `topic` stays `string[]`.
+
+## Resuming after a restart (`cursorStore`)
+
+By default the polling cursor lives in memory only, so a restarted listener
+starts again from `startLedger` — replaying events, or failing outright once
+that ledger has fallen out of the RPC node's retention window. Pass a
+`cursorStore` to persist progress and resume where you left off:
+
+```ts
+import { FileCursorStore, HorizonListener } from 'horizon-listener';
+
+const listener = new HorizonListener({
+  eventSource,
+  onEvent: async (event) => { await webhook.send(event); },
+  cursorStore: new FileCursorStore('/var/lib/horizon-listener/cursor'),
+});
+```
+
+A cursor store is any object implementing:
+
+```ts
+interface CursorStore {
+  load(): Promise<string | null | undefined> | string | null | undefined;
+  save(cursor: string): Promise<void> | void;
+}
+```
+
+- On `start()`, the listener calls `load()`. If it returns a cursor, polling
+  resumes from it and `startLedger` is ignored; otherwise the first query is
+  cursor-less and starts at `startLedger`.
+- After each fully processed page, the listener calls `save(cursor)` with the
+  new cursor. The next page is not fetched until `save()` resolves.
+- `FileCursorStore` writes the cursor to the given file path atomically
+  (temp file + rename) so a crash mid-write cannot corrupt it. The directory
+  must already exist and be writable.
+
+### Delivery semantics: at-least-once
+
+With a cursor store the listener is **at-least-once**, not exactly-once. The
+cursor is saved only after a page has been processed, so a crash or restart
+between processing a page and saving its cursor causes that page to be
+delivered again. Consumers must therefore be idempotent — for example by
+deduplicating on the event id (the same value sent in the webhook
+`Idempotency-Key` header). A cursor store does not remove duplicates; it
+prevents the much larger replay (or retention-window failure) that comes from
+restarting at `startLedger`.
 
 ## Polling mode vs stream mode
 
@@ -444,6 +491,56 @@ process manager would be responsible for restarting the process.
 
 Individual `onEvent` handler errors are caught and logged without stopping
 the polling loop, so one bad event doesn't take down the whole listener.
+
+If `onEvent` throws and the `onEventFailure` handler **also** throws (for
+example because the dead-letter disk is full), the event has been neither
+delivered nor stored. By default the listener does **not** advance the cursor
+past that page: it keeps the current cursor, backs off, and retries the page,
+so the event is not silently lost. Each such occurrence is counted in the
+metrics as an `event_relay` failure with outcome `failure` (and logged at
+`error` level).
+
+If you would rather keep moving and accept the loss (for example when the
+failure handler is best-effort), opt in with:
+
+```ts
+new HorizonListener({
+  eventSource,
+  onEvent,
+  onEventFailure,
+  continueOnFailureHandlerError: true, // default: false
+});
+```
+
+With `continueOnFailureHandlerError: true` the listener logs the error, counts
+it in the metrics, and advances the cursor as before.
+
+## RPC request timeout
+
+`RpcEventSource` applies a timeout to every `getEvents` call so a node that
+accepts the connection but never answers cannot hang the listener. The default
+is **30 seconds** (`timeoutMs: 30_000`). When the timeout fires the call
+rejects, which is handled like any other poll failure (logged, backed off,
+retried up to `maxRetries`).
+
+`stop()` also interrupts a pending `getEvents` call: the in-flight request is
+raced against the stop signal, so `listener.stop()` returns promptly even if
+the RPC node is unresponsive.
+
+To disable the timeout entirely, pass `timeoutMs: 0` (or `Infinity`):
+
+```ts
+new RpcEventSource({
+  rpcUrl,
+  networkPassphrase,
+  contractIds,
+  startLedger,
+  timeoutMs: 0, // no timeout; not recommended for remote RPC nodes
+});
+```
+
+Disabling the timeout is only advisable against a local or otherwise trusted
+RPC endpoint; `stop()` still interrupts a pending call.
 
 ## Graceful shutdown
 

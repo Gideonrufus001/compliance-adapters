@@ -335,6 +335,93 @@ describe('RpcEventSource', () => {
     expect(mockServer.getEvents).toHaveBeenCalled();
   });
 
+  it('applies a default ~30s timeout when timeoutMs is not provided', async () => {
+    jest.useFakeTimers();
+    try {
+      const mockServer = {
+        getEvents: jest.fn(() => new Promise(() => undefined)),
+      };
+
+      const source = new RpcEventSource({
+        startLedger: 1000,
+        rpcUrl: 'http://localhost:8000',
+        networkPassphrase: 'Test SDF Network ; September 2015',
+        contractIds: ['CTEST'],
+      });
+
+      (source as any).servers.set(source.activeRpcUrl, mockServer);
+
+      const promise = source.getEvents(undefined);
+      const assertion = expect(promise).rejects.toThrow('timeout');
+
+      // Should not have timed out before the default window elapses.
+      jest.advanceTimersByTime(29_000);
+      await Promise.resolve();
+
+      jest.advanceTimersByTime(1_000);
+      await assertion;
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('allows disabling the timeout with timeoutMs: 0', async () => {
+    jest.useFakeTimers();
+    try {
+      const mockServer = {
+        getEvents: jest.fn(() => {
+          return new Promise((resolve) => {
+            setTimeout(() => resolve({ events: [], cursor: 'late-cursor' }), 60_000);
+          });
+        }),
+      };
+
+      const source = new RpcEventSource({
+        startLedger: 1000,
+        rpcUrl: 'http://localhost:8000',
+        networkPassphrase: 'Test SDF Network ; September 2015',
+        contractIds: ['CTEST'],
+        timeoutMs: 0,
+      });
+
+      (source as any).servers.set(source.activeRpcUrl, mockServer);
+
+      const promise = source.getEvents(undefined);
+      jest.advanceTimersByTime(60_000);
+
+      const result = await promise;
+      expect(result.nextCursor).toBe('late-cursor');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('interrupts a hung getEvents call when stop() is called', async () => {
+    jest.useFakeTimers();
+    try {
+      const mockServer = {
+        getEvents: jest.fn(() => new Promise(() => undefined)),
+      };
+
+      const source = new RpcEventSource({
+        startLedger: 1000,
+        rpcUrl: 'http://localhost:8000',
+        networkPassphrase: 'Test SDF Network ; September 2015',
+        contractIds: ['CTEST'],
+      });
+
+      (source as any).servers.set(source.activeRpcUrl, mockServer);
+
+      const promise = source.getEvents(undefined);
+      const assertion = expect(promise).rejects.toThrow(/stop/i);
+
+      source.stop();
+      await assertion;
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('does not return empty cursor when response has no events and no cursor (issue #302)', async () => {
     const mockResponse = {
       events: [],

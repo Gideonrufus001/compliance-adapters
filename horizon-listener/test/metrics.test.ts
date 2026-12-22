@@ -309,6 +309,69 @@ describe('HorizonListener metrics integration', () => {
     expect(metrics.counter.get('event_relay', 'success')).toBe(0);
   });
 
+  it('records event_relay failure_handler_error when onEventFailure throws', async () => {
+    const event = makeEvent({ id: 'evt-dlq-full' });
+    const getEvents = jest
+      .fn()
+      .mockResolvedValueOnce({ events: [event], nextCursor: 'c1' })
+      .mockResolvedValueOnce({ events: [], nextCursor: 'c2' });
+
+    const eventSource: EventSource = { getEvents };
+    const metrics = new MetricsRegistry();
+    let didFail = false;
+
+    const listener = new HorizonListener({
+      eventSource,
+      onEvent: () => {
+        didFail = true;
+        throw new Error('handler error');
+      },
+      onEventFailure: () => {
+        throw new Error('dead-letter disk full');
+      },
+      sleep: async () => {
+        if (didFail) listener.stop();
+      },
+      metrics,
+    });
+
+    await listener.start();
+
+    expect(metrics.counter.get('event_relay', 'failure')).toBe(1);
+    expect(metrics.counter.get('event_relay', 'failure_handler_error')).toBe(1);
+    expect(metrics.counter.get('event_relay', 'success')).toBe(0);
+  });
+
+  it('does not count failure_handler_error when onEventFailure succeeds', async () => {
+    const event = makeEvent({ id: 'evt-dlq-ok' });
+    const getEvents = jest
+      .fn()
+      .mockResolvedValueOnce({ events: [event], nextCursor: 'c1' })
+      .mockResolvedValueOnce({ events: [], nextCursor: 'c2' });
+
+    const eventSource: EventSource = { getEvents };
+    const metrics = new MetricsRegistry();
+    let didFail = false;
+
+    const listener = new HorizonListener({
+      eventSource,
+      onEvent: () => {
+        didFail = true;
+        throw new Error('handler error');
+      },
+      onEventFailure: jest.fn(),
+      sleep: async () => {
+        if (didFail) listener.stop();
+      },
+      metrics,
+    });
+
+    await listener.start();
+
+    expect(metrics.counter.get('event_relay', 'failure')).toBe(1);
+    expect(metrics.counter.get('event_relay', 'failure_handler_error')).toBe(0);
+  });
+
   it('records rpc_poll cancelled when maxRetries is exhausted', async () => {
     const getEvents = jest.fn().mockRejectedValue(new Error('always down'));
     const eventSource: EventSource = { getEvents };

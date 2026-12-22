@@ -41,6 +41,12 @@ export { Counter }
 export function createWebhookForwarder(options: WebhookForwarderOptions): HorizonListener;
 
 // @public
+export interface CursorStore {
+    load(): Promise<string | undefined> | string | undefined;
+    save(cursor: string): Promise<void> | void;
+}
+
+// @public
 export interface DeadLetterEvent {
     // (undocumented)
     error: {
@@ -77,6 +83,17 @@ interface EventSource_2 {
 export { EventSource_2 as EventSource }
 
 // @public
+export class FileCursorStore implements CursorStore {
+    constructor(filePath: string);
+    // (undocumented)
+    getFilePath(): string;
+    // (undocumented)
+    load(): Promise<string | undefined>;
+    // (undocumented)
+    save(cursor: string): Promise<void>;
+}
+
+// @public
 export class FileDeadLetterQueue extends InMemoryDeadLetterQueue {
     constructor(filePath: string);
     // (undocumented)
@@ -109,6 +126,10 @@ export class HorizonListener {
 export interface HorizonListenerOptions {
     // (undocumented)
     backoffOptions?: BackoffOptions;
+    // (undocumented)
+    continueOnFailureHandlerError?: boolean;
+    // (undocumented)
+    cursorStore?: CursorStore;
     eventRetry?: {
         maxRetries?: number;
         jitter?: boolean;
@@ -212,6 +233,8 @@ export class RpcEventSource implements EventSource_2 {
         latestLedger?: number;
         nextCursor: string;
     }>;
+    // (undocumented)
+    stop(): void;
 }
 
 // @public (undocumented)

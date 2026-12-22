@@ -12,35 +12,15 @@ export interface ListenerConfig {
    */
   leaderElection?: LeaderElectionConfig;
   /**
-   * Optional page size (`pagination.limit`) sent to Horizon when fetching
-   * events. Must be an integer within the range accepted by the RPC
-   * (see {@link MIN_PAGE_LIMIT}..{@link MAX_PAGE_LIMIT}). When omitted, the
-   * RPC default page size is used.
+   * Controls what happens when `onEvent` fails and `onEventFailure` throws as
+   * well (for example because the dead-letter disk is full). By default
+   * (`false`) the cursor is not advanced past the current page; the listener
+   * retries the page with backoff so the event is neither delivered nor stored
+   * is not silently lost. Set to `true` to log the error and advance the cursor
+   * anyway, accepting that the event may be lost. Such cases are always counted
+   * in the metrics.
    */
-  limit?: number;
-}
-
-/** Smallest page size accepted by Horizon's `pagination.limit` parameter. */
-export const MIN_PAGE_LIMIT = 1;
-
-/** Largest page size accepted by Horizon's `pagination.limit` parameter. */
-export const MAX_PAGE_LIMIT = 200;
-
-/**
- * Validate an optional page limit. Returns `undefined` when no limit is
- * configured, otherwise the validated integer. Throws when the value is not
- * an integer within {@link MIN_PAGE_LIMIT}..{@link MAX_PAGE_LIMIT}.
- */
-export function resolvePageLimit(limit: number | undefined): number | undefined {
-  if (limit === undefined) {
-    return undefined;
-  }
-  if (!Number.isInteger(limit) || limit < MIN_PAGE_LIMIT || limit > MAX_PAGE_LIMIT) {
-    throw new Error(
-      `limit must be an integer between ${MIN_PAGE_LIMIT} and ${MAX_PAGE_LIMIT}, got ${limit}`,
-    );
-  }
-  return limit;
+  continueOnFailureHandlerError?: boolean;
 }
 
 export interface LeaderElectionConfig {
