@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://horizon-listener/schemas/v1.json",
   "title": "Horizon Listener Webhook Payload (v1)",
-  "description": "Webhook payload schema for WEBHOOK_SCHEMA_VERSION = \"v1\". Supports both a single-event body `{ event }` and a batched body `{ events }`.",
+  "description": "Webhook payload schema for WEBHOOK_SCHEMA_VERSION = \"v1\". Supports both a single-event body `{ schemaVersion, event }` and a batched body `{ schemaVersion, events }`.",
   "oneOf": [
     {
       "$ref": "#/definitions/singleEventBody"
@@ -47,8 +47,13 @@
       "type": "object",
       "description": "Single-event webhook body.",
       "additionalProperties": false,
-      "required": ["event"],
+      "required": ["schemaVersion", "event"],
       "properties": {
+        "schemaVersion": {
+          "type": "integer",
+          "const": 1,
+          "description": "Payload schema version; matches the X-Compliance-Schema-Version header."
+        },
         "event": {
           "$ref": "#/definitions/rawContractEvent"
         }
@@ -58,8 +63,13 @@
       "type": "object",
       "description": "Batched webhook body containing multiple events.",
       "additionalProperties": false,
-      "required": ["events"],
+      "required": ["schemaVersion", "events"],
       "properties": {
+        "schemaVersion": {
+          "type": "integer",
+          "const": 1,
+          "description": "Payload schema version; matches the X-Compliance-Schema-Version header."
+        },
         "events": {
           "type": "array",
           "description": "List of contract events included in this batch.",
