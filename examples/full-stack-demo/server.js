@@ -419,7 +419,7 @@ app.get('/auth', (req, res) => {
 // (showcases InMemoryRevocationStore check before verifyChallenge — #287)
 // ---------------------------------------------------------------------------
 
-app.post('/auth', (req, res) => {
+app.post('/auth', async (req, res, next) => {
   const { transaction } = req.body ?? {};
   if (!transaction) {
     return res.status(400).json({ error: 'missing transaction in request body' });
@@ -438,12 +438,17 @@ app.post('/auth', (req, res) => {
     return res.status(401).json({ error: 'token_revoked' });
   }
 
-  const result = verifyChallenge(transaction, {
-    serverAccountId: SERVER_KEYPAIR.publicKey(),
-    networkPassphrase: NETWORK_PASSPHRASE,
-    homeDomains: HOME_DOMAIN,
-    webAuthDomain: HOME_DOMAIN,
-  });
+  let result;
+  try {
+    result = await verifyChallenge(transaction, {
+      serverAccountId: SERVER_KEYPAIR.publicKey(),
+      networkPassphrase: NETWORK_PASSPHRASE,
+      homeDomains: HOME_DOMAIN,
+      webAuthDomain: HOME_DOMAIN,
+    });
+  } catch (err) {
+    return next(err);
+  }
 
   if (!result.valid) {
     sep10AuthTotal.labels('failure').inc();
@@ -602,7 +607,7 @@ const paymentsCheckedTotal = new promClient.Counter({
   registers: [registry],
 });
 
-app.post('/payments/check', async (req, res) => {
+app.post('/payments/check', async (req, res, next) => {
   const { transaction, destination, amount } = req.body ?? {};
 
   if (!transaction || typeof transaction !== 'string') {
@@ -626,12 +631,17 @@ app.post('/payments/check', async (req, res) => {
     return res.status(401).json({ error: 'token_revoked' });
   }
 
-  const authResult = verifyChallenge(transaction, {
-    serverAccountId: SERVER_KEYPAIR.publicKey(),
-    networkPassphrase: NETWORK_PASSPHRASE,
-    homeDomains: HOME_DOMAIN,
-    webAuthDomain: HOME_DOMAIN,
-  });
+  let authResult;
+  try {
+    authResult = await verifyChallenge(transaction, {
+      serverAccountId: SERVER_KEYPAIR.publicKey(),
+      networkPassphrase: NETWORK_PASSPHRASE,
+      homeDomains: HOME_DOMAIN,
+      webAuthDomain: HOME_DOMAIN,
+    });
+  } catch (err) {
+    return next(err);
+  }
 
   if (!authResult.valid) {
     sep10AuthTotal.labels('failure').inc();
@@ -698,6 +708,20 @@ app.post('/payments/check', async (req, res) => {
     paymentsCheckedTotal.labels('error').inc();
     return res.status(500).json({ error: 'compliance_check_error', detail: err.message });
   }
+});
+
+// ---------------------------------------------------------------------------
+// Central error handler
+// ---------------------------------------------------------------------------
+
+// Forward rejected async route handlers (passed to next(err)) to a JSON 500.
+app.use((err, _req, res, _next) => {
+  console.error('[demo] unhandled error:', err);
+  if (res.headersSent) return;
+  return res.status(500).json({
+    error: 'internal_error',
+    detail: err instanceof Error ? err.message : String(err),
+  });
 });
 
 // ---------------------------------------------------------------------------

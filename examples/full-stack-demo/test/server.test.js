@@ -16,6 +16,7 @@
  */
 
 const request = require('supertest');
+const { Keypair, Transaction } = require('@stellar/stellar-sdk');
 
 // The server module exports `app` without starting a listener
 const { app, revocationStore, providerRegistry } = require('../server');
@@ -64,6 +65,40 @@ describe('POST /auth', () => {
     const res = await request(app).post('/auth').send({ transaction: 'not-a-real-xdr' });
     expect(res.status).toBe(401);
     expect(res.body.error).toBe('unauthorized');
+  });
+});
+
+describe('SEP-10 challenge, signature and login (#1296)', () => {
+  async function signedChallenge(client) {
+    const challengeRes = await request(app).get(`/auth?account=${client.publicKey()}`);
+    expect(challengeRes.status).toBe(200);
+    expect(typeof challengeRes.body.transaction).toBe('string');
+
+    const tx = new Transaction(challengeRes.body.transaction, challengeRes.body.network_passphrase);
+    tx.sign(client);
+    return tx.toXDR();
+  }
+
+  it('verifies a real signed challenge and returns the authenticated address', async () => {
+    const client = Keypair.random();
+    const signedXdr = await signedChallenge(client);
+
+    const authRes = await request(app).post('/auth').send({ transaction: signedXdr });
+    expect(authRes.status).toBe(200);
+    expect(authRes.body.address).toBe(client.publicKey());
+  });
+
+  it('uses the awaited verification result on /payments/check', async () => {
+    const client = Keypair.random();
+    const destination = 'GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57';
+    const signedXdr = await signedChallenge(client);
+
+    const paymentRes = await request(app)
+      .post('/payments/check')
+      .send({ transaction: signedXdr, destination, amount: '10' });
+    expect(paymentRes.status).toBe(200);
+    expect(paymentRes.body.allowed).toBe(true);
+    expect(paymentRes.body.source).toBe(client.publicKey());
   });
 });
 
