@@ -167,6 +167,35 @@ describe('compliance-adapters CLI wrapper (bin/compliance-adapters.js)', () => {
       expect(code).toBe(1);
       expect(stderr).toContain('--from must be a non-negative integer ledger');
     });
+
+    it('starts tail without --limit (#1295)', () => {
+      const { stderr } = runWithError([
+        'tail',
+        '--contract',
+        'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABH4M',
+        '--from',
+        '1',
+        '--rpc-url',
+        'http://127.0.0.1:1',
+      ]);
+      // The default limit is unlimited; the command must not reject it.
+      expect(stderr).not.toContain('--limit must be a positive integer');
+      expect(stderr).not.toContain('Invalid flag: --limit');
+    });
+
+    it('still rejects an explicit invalid --limit (#1295)', () => {
+      const { stderr, code } = runWithError([
+        'tail',
+        '--contract',
+        'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABH4M',
+        '--from',
+        '1',
+        '--limit',
+        '0',
+      ]);
+      expect(code).toBe(1);
+      expect(stderr).toContain('--limit must be a positive integer');
+    });
   });
 
   describe('sync-sanctions command dispatch', () => {

@@ -401,8 +401,10 @@ Example:
     process.exitCode = 1;
     return;
   }
-  const limit = args['limit'] !== undefined ? Number(args['limit']) : Infinity;
-  if (!Number.isInteger(limit) || limit < 1) {
+  // Validate --limit only when it is provided; the default is unlimited.
+  const rawLimit = args['limit'];
+  const limit = rawLimit !== undefined ? Number(rawLimit) : Infinity;
+  if (rawLimit !== undefined && (rawLimit === true || !Number.isInteger(limit) || limit < 1)) {
     console.error('Invalid flag: --limit must be a positive integer');
     process.exitCode = 1;
     return;
